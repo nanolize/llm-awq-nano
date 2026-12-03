@@ -1,1200 +1,432 @@
-#    Modified from https://github.com/haotian-liu/LLaVA
-#    Copyright 2023 Haotian Liu
-#
-#    Licensed under the Apache License, Version 2.0 (the "License");
-#    you may not use this file except in compliance with the License.
-#    You may obtain a copy of the License at
-#
-#        http://www.apache.org/licenses/LICENSE-2.0
-#
-#    Unless required by applicable law or agreed to in writing, software
-#    distributed under the License is distributed on an "AS IS" BASIS,
-#    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-#    See the License for the specific language governing permissions and
-#    limitations under the License.
+# Copyright 2023 Haotian Liu (LLaVA).
+# SPDX-License-Identifier: Apache-2.0
+if not __package__ and __name__ == "__main__":
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import argparse
 import datetime
+import hashlib
 import json
-import os
+from pathlib import Path
 import time
+
+from tinychat.utils.log_utils import build_logger, moderation_msg, server_error_msg, violates_moderation
+
+logger = build_logger("gradio_web_server", "gradio_web_server.log")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--controller-url", default="http://localhost:21001")
+    parser.add_argument("--concurrency-count", type=int, default=10)
+    parser.add_argument("--model-list-mode", choices=("once", "reload"), default="once")
+    for switch in ("share", "moderate", "embed"):
+        parser.add_argument("--" + switch, action="store_true")
+    parser.add_argument("--auto-pad-image-token", action="store_true",
+                        help="Automatically pad <image> token to the before of the prompt if no user inputs.")
+    args = parser.parse_args()
 
 import gradio as gr
 import requests
 
+from tinychat.serve.llava_conv import SeparatorStyle, conv_templates, get_conversation
+from tinychat.utils.constants import AUTO_FILL_IM_TOKEN_HOLDER, LLAVA_DEFAULT_IMAGE_TOKEN, LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER
+
 LOGDIR = "."
-
-from tinychat.serve.llava_conv import (
-    default_conversation,
-    conv_templates,
-    get_conversation,
-    SeparatorStyle,
-)
-from tinychat.utils.log_utils import (
-    build_logger,
-    server_error_msg,
-    violates_moderation,
-    moderation_msg,
-)
-import hashlib
-
-IMAGE_BOX_NUM = 3
-BUTTON_LIST_LEN = 2
-
-logger = build_logger("gradio_web_server", "gradio_web_server.log")
-
+IMAGE_TOKEN_VIS = r"**\<image\>**"
 headers = {"User-Agent": "TinyChat AWQ Chatbot"}
+no_change_btn, enable_btn, disable_btn = (gr.Button.update(**options) for options in ({}, {"interactive": True}, {"interactive": False}))
 
-no_change_btn = gr.Button.update()
-enable_btn = gr.Button.update(interactive=True)
-disable_btn = gr.Button.update(interactive=False)
 
-from tinychat.utils.constants import (
-    LLAVA_DEFAULT_IMAGE_TOKEN,
-    LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER,
-    AUTO_FILL_IM_TOKEN_HOLDER,
-)
-
-# IMAGE_TOKEN_VIS = "**[IMAGE]**"
-IMAGE_TOKEN_VIS = "**\<image\>**"
-
-priority = {
-    "vicuna-13b": "aaaaaaa",
-    "koala-13b": "aaaaaab",
-}
+def _buttons(button):
+    return (button, button)
 
 
 def get_conv_log_filename():
-    t = datetime.datetime.now()
-    name = os.path.join(LOGDIR, f"{t.year}-{t.month:02d}-{t.day:02d}-conv.json")
-    return name
+    return str(Path(LOGDIR) / f"{datetime.datetime.now():%Y-%m-%d}-conv.json")
 
 
 def get_model_list():
-    ret = requests.post(args.controller_url + "/refresh_all_workers")
-    assert ret.status_code == 200
-    ret = requests.post(args.controller_url + "/list_models")
-    models = ret.json()["models"]
-    models.sort(key=lambda x: priority.get(x, x))
-    logger.info(f"Models: {models}")
-    return models
-
-
-get_window_url_params = """
-function() {
-    const params = new URLSearchParams(window.location.search);
-    url_params = Object.fromEntries(params);
-    console.log(url_params);
-    return url_params;
-    }
-"""
+    refresh = requests.post(f"{args.controller_url}/refresh_all_workers")
+    assert refresh.status_code == 200
+    names = requests.post(f"{args.controller_url}/list_models").json()["models"]
+    ranks = {"vicuna-13b": "aaaaaaa", "koala-13b": "aaaaaab"}
+    names.sort(key=lambda name: ranks.get(name, name))
+    logger.info(f"Models: {names}")
+    return names
 
 
 def load_demo(url_params, prompt_style_btn, request: gr.Request):
     logger.info(f"load_demo. ip: {request.client.host}. params: {url_params}")
-
-    dropdown_update = gr.Dropdown.update(visible=True)
-    if "model" in url_params:
-        model = url_params["model"]
-        if model in models:
-            dropdown_update = gr.Dropdown.update(value=model, visible=True)
-    state = get_conversation(prompt_style_btn)
-    # state = default_conversation.copy()
-    return state, dropdown_update
+    config = {"visible": True}
+    if url_params.get("model") in models:
+        config["value"] = url_params["model"]
+    return get_conversation(prompt_style_btn), gr.Dropdown.update(**config)
 
 
 def load_demo_refresh_model_list(prompt_style_btn, request: gr.Request):
     logger.info(f"load_demo. ip: {request.client.host}")
-    models = get_model_list()
-    state = get_conversation(prompt_style_btn)
-    # state = default_conversation.copy()
-    dropdown_update = gr.Dropdown.update(
-        choices=models, value=models[0] if len(models) > 0 else ""
-    )
-    return state, dropdown_update
-
-
-# def vote_last_response(state, vote_type, model_selector, request: gr.Request):
-#     with open(get_conv_log_filename(), "a") as fout:
-#         data = {
-#             "tstamp": round(time.time(), 4),
-#             "type": vote_type,
-#             "model": model_selector,
-#             "state": state.dict(),
-#             "ip": request.client.host,
-#         }
-#         fout.write(json.dumps(data) + "\n")
-
-
-# def upvote_last_response(state, model_selector, request: gr.Request):
-#     logger.info(f"upvote. ip: {request.client.host}")
-#     vote_last_response(state, "upvote", model_selector, request)
-#     return ("",) + (disable_btn,) * 3
-
-
-# def downvote_last_response(state, model_selector, request: gr.Request):
-#     logger.info(f"downvote. ip: {request.client.host}")
-#     vote_last_response(state, "downvote", model_selector, request)
-#     return ("",) + (disable_btn,) * 3
-
-
-# def flag_last_response(state, model_selector, request: gr.Request):
-#     logger.info(f"flag. ip: {request.client.host}")
-#     vote_last_response(state, "flag", model_selector, request)
-#     return ("",) + (disable_btn,) * 3
+    choices = get_model_list()
+    return get_conversation(prompt_style_btn), gr.Dropdown.update(choices=choices, value=next(iter(choices), ""))
 
 
 def regenerate(state, image_process_mode, request: gr.Request):
     logger.info(f"regenerate. ip: {request.client.host}")
-    state.messages[-1][-1] = None
-    prev_human_msg = state.messages[-2]
-    if type(prev_human_msg[1]) in (tuple, list):
-        prev_human_msg[1] = (*prev_human_msg[1][:2], image_process_mode)
+    message = state.messages[-2]
+    if isinstance(message[1], (list, tuple)):
+        message[1] = tuple(message[1][:2]) + (image_process_mode,)
+    state.messages[-1][1] = None
     state.skip_next = False
-    return (state, state.to_gradio_chatbot(), "") + (disable_btn,) * BUTTON_LIST_LEN
+    return state, state.to_gradio_chatbot(), "", *_buttons(disable_btn)
 
 
 def change_prompt_style(state, prompt_style_btn, request: gr.Request):
-    if state.version != prompt_style_btn:
-        state = get_conversation(prompt_style_btn)
-    return state
+    return state if prompt_style_btn == state.version else get_conversation(prompt_style_btn)
+
+
+def clear_text_history(state, prompt_style_btn, request: gr.Request):
+    fresh = get_conversation(prompt_style_btn)
+    return fresh, fresh.to_gradio_chatbot()
 
 
 def clear_history(prompt_style_btn, request: gr.Request):
     logger.info(f"clear_history. ip: {request.client.host}")
-    state = get_conversation(prompt_style_btn)
-    return (
-        (state, state.to_gradio_chatbot(), "")
-        + (None,) * IMAGE_BOX_NUM
-        + (None,)  # Videobox
-        + (disable_btn,) * BUTTON_LIST_LEN
-    )
+    return *clear_text_history(None, prompt_style_btn, request), "", None, None, None, None, *_buttons(disable_btn)
 
 
-def clear_text_history(state, prompt_style_btn, request: gr.Request):
-    state = get_conversation(prompt_style_btn)
-    return (state, state.to_gradio_chatbot())
+def _example_state(*images, video=None, style="default"):
+    return get_conversation(style), *images, *(None,) * (3 - len(images)), video, style
 
 
 def clear_after_click_example_1_video(videobox, textbox):
-    imagebox = None
-    imagebox_2 = None
-    imagebox_3 = None
-    state = get_conversation("default")
-    prompt_style_btn = "default"
-    return (state, imagebox, imagebox_2, imagebox_3, videobox, prompt_style_btn)
+    return _example_state(video=videobox)
 
 
 def clear_after_click_example_1_image(imagebox, textbox):
-    imagebox_2 = None
-    imagebox_3 = None
-    videobox = None
-    state = get_conversation("default")
-    prompt_style_btn = "default"
-    return (state, imagebox, imagebox_2, imagebox_3, videobox, prompt_style_btn)
+    return _example_state(imagebox)
 
 
 def clear_after_click_example_2_image(imagebox, imagebox_2, textbox):
-    imagebox_3 = None
-    videobox = None
-    state = get_conversation("default")
-    prompt_style_btn = "default"
-    return (state, imagebox, imagebox_2, imagebox_3, videobox, prompt_style_btn)
+    return _example_state(imagebox, imagebox_2)
 
 
 def clear_after_click_example_3_image(imagebox, imagebox_2, imagebox_3, textbox):
-    videobox = None
-    state = get_conversation("default")
-    prompt_style_btn = "default"
-    return (state, imagebox, imagebox_2, imagebox_3, videobox, prompt_style_btn)
+    return _example_state(imagebox, imagebox_2, imagebox_3)
 
 
 def clear_after_click_example_3_image_icl(imagebox, imagebox_2, imagebox_3, textbox):
-    videobox = None
-    state = get_conversation("no-sys")
-    prompt_style_btn = "no-sys"
-    return (state, imagebox, imagebox_2, imagebox_3, videobox, prompt_style_btn)
+    return _example_state(imagebox, imagebox_2, imagebox_3, style="no-sys")
 
 
-def add_images(
-    state,
-    imagebox,
-    imagebox_2,
-    imagebox_3,
-    videobox,
-    image_process_mode,
-    request: gr.Request,
-):
+def _frames(path):
+    import cv2
+    from PIL import Image
+    reader = cv2.VideoCapture(path)
+    try:
+        length = int(reader.get(cv2.CAP_PROP_FRAME_COUNT))
+        stride = max(length // 8, 1)
+        print("duration:", length / reader.get(cv2.CAP_PROP_FPS), "frames:", length, "intervals:", stride)
+        for index in range(stride * 8):
+            ok, frame = reader.read()
+            if not ok:
+                break
+            if index % stride == 0:
+                yield Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    finally:
+        reader.release()
+
+
+def add_images(state, imagebox, imagebox_2, imagebox_3, videobox, image_process_mode, request: gr.Request):
     if state.image_loaded:
-        # return (state,) + (None,) * IMAGE_BOX_NUM
         return state
-
-    def extract_frames(video_path):
-        import cv2
-        from PIL import Image
-
-        vidcap = cv2.VideoCapture(video_path)
-        fps = vidcap.get(cv2.CAP_PROP_FPS)
-        frame_count = int(vidcap.get(cv2.CAP_PROP_FRAME_COUNT))
-        duration = frame_count / fps
-
-        frame_interval = frame_count // 8
-        print(
-            "duration:", duration, "frames:", frame_count, "intervals:", frame_interval
-        )
-        # frame_interval = 10
-
-        def get_frame(max_frames):
-            # frame_id = int(fps * stamp)
-            # vidcap.set(cv2.CAP_PROP_POS_FRAMES, frame_id)
-            # ret, frame = vidcap.read()
-            images = []
-            count = 0
-            success = True
-            while success:
-                success, frame = vidcap.read()
-                if count % frame_interval == 0:
-                    img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    im_pil = Image.fromarray(img)
-                    images.append(im_pil)
-                    if len(images) == max_frames:
-                        return images
-
-                count += 1
-            # assert ret, "videocap.read fails!"
-            # img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            # im_pil = Image.fromarray(img)
-            # print(f"loading {stamp} success")
-            return images
-
-        # return [get_frame(0), get_frame(stamp1), get_frame(stamp2)]
-        # img = get_frame(0)
-        # img1 = get_frame(frame_interval * 1)
-        # return [img, img1, img, img1, img, img1,]
-        return get_frame(8)
-
-    frames = [
-        None,
-    ]
+    frames = [None] if videobox is None else list(_frames(videobox))
     if videobox is not None:
-        frames = extract_frames(videobox)
-        # add frames as regular images
         logger.info(f"Got videobox: {videobox}.")
-
     logger.info(f"add_image. ip: {request.client.host}.")
-    image_list = [imagebox, imagebox_2, imagebox_3, *frames]
-    logger.info(f"image_list: {image_list}")
-
-    im_count = 0
-    for image in image_list:
-        if image is not None:
-            im_count += 1
-    for image in image_list:
-        if image is not None:
-            if args.auto_pad_image_token or im_count == 1:
-                text = (AUTO_FILL_IM_TOKEN_HOLDER, image, image_process_mode)
-            else:
-                text = ("", image, image_process_mode)
-            state.append_message(None, text)
-            state.append_message(
-                None, None
-            )  # in order to match the input-output pair for textbox outputs
-            # state.append_message(state.roles[0], text)
-            # state.append_message(state.roles[1], None)
-    # state.skip_next = False
-    logger.info(f"im_count {im_count}. ip: {request.client.host}.")
+    slots = [imagebox, imagebox_2, imagebox_3, *frames]
+    logger.info(f"image_list: {slots}")
+    images = [image for image in slots if image is not None]
+    token = AUTO_FILL_IM_TOKEN_HOLDER if args.auto_pad_image_token or len(images) == 1 else ""
+    for image in images:
+        state.append_message(None, (token, image, image_process_mode))
+        state.append_message(None, None)
+    logger.info(f"im_count {len(images)}. ip: {request.client.host}.")
     state.image_loaded = True
-    # return (state,) + (None,) * IMAGE_BOX_NUM
     return state
+
+
+def _turn(state, content):
+    state.append_message(state.roles[0], content)
+    state.append_message(state.roles[1], None)
+    state.skip_next = False
 
 
 def add_text_only(state, text, request: gr.Request):
     logger.info(f"add_text_only. ip: {request.client.host}. len: {len(text)}")
-
-    if args.moderate:
-        flagged = violates_moderation(text)
-        if flagged:
-            state.skip_next = True
-            return (state, moderation_msg) + (no_change_btn,) * BUTTON_LIST_LEN
-
-    # This is 1536 characters, rather than tokens
-    text = text[:1536]  # Hard cut-off
-    state.append_message(state.roles[0], text)
-    state.append_message(state.roles[1], None)
-    state.skip_next = False
-    return (state, "") + (disable_btn,) * BUTTON_LIST_LEN
-
-
-def add_text(
-    state, text, image, image_process_mode, prompt_style_btn, request: gr.Request
-):
-    logger.info(f"add_text. ip: {request.client.host}. len: {len(text)}")
-    if len(text) <= 0 and image is None:
+    if args.moderate and violates_moderation(text):
         state.skip_next = True
-        return (state, state.to_gradio_chatbot(), "", None) + (
-            no_change_btn,
-        ) * BUTTON_LIST_LEN
-    if args.moderate:
-        flagged = violates_moderation(text)
-        if flagged:
-            state.skip_next = True
-            return (state, state.to_gradio_chatbot(), moderation_msg, None) + (
-                no_change_btn,
-            ) * BUTTON_LIST_LEN
+        return state, moderation_msg, *_buttons(no_change_btn)
+    _turn(state, text[:1536])
+    return state, "", *_buttons(disable_btn)
 
-    text = text[:1536]  # Hard cut-off
+
+def add_text(state, text, image, image_process_mode, prompt_style_btn, request: gr.Request):
+    logger.info(f"add_text. ip: {request.client.host}. len: {len(text)}")
+    notice = None
+    if not text and image is None:
+        notice = ""
+    elif args.moderate and violates_moderation(text):
+        notice = moderation_msg
+    if notice is not None:
+        state.skip_next = True
+        return state, state.to_gradio_chatbot(), notice, None, *_buttons(no_change_btn)
+    content = text[:1536]
     if image is not None:
-        text = text[:1200]  # Hard cut-off for images
-        if "<image>" not in text:
-            # text = '<Image><image></Image>' + text
-            text = text + "\n<image>"
-        text = (text, image, image_process_mode)
-        if len(state.get_images(return_pil=True)) > 0:
+        caption = text[:1200]
+        content = (caption if "<image>" in caption else caption + "\n<image>", image, image_process_mode)
+        if state.get_images(return_pil=True):
             state = get_conversation(prompt_style_btn)
-            # state = default_conversation.copy()
-    state.append_message(state.roles[0], text)
-    state.append_message(state.roles[1], None)
-    state.skip_next = False
-    return (state, state.to_gradio_chatbot(), "", None) + (
-        disable_btn,
-    ) * BUTTON_LIST_LEN
+    _turn(state, content)
+    return state, state.to_gradio_chatbot(), "", None, *_buttons(disable_btn)
 
 
-def http_bot(
-    state,
-    model_selector,
-    temperature,
-    top_p,
-    max_new_tokens,
-    prompt_style_btn,
-    request: gr.Request,
-):
-    logger.info(f"http_bot. ip: {request.client.host}")
-    start_tstamp = time.time()
-    model_name = model_selector
+def _model_style(name):
+    key = name.lower()
+    if "llava" in key:
+        if "llama-2" in key:
+            return "llava_llama_2"
+        if "v1" not in key and "mpt" in key:
+            return "mpt"
+        version = "v1" if "v1" in key else "v0"
+        tagged = "mmtag" in key or ("plain" in key and "finetune" not in key)
+        return version + "_mmtag" if tagged else "llava_" + version
+    if "mpt" in name:
+        return "mpt_text"
+    return "llama_2" if "llama-2" in name else "vicuna_v1"
 
+
+def _screen(state, button, mark_images=False):
+    rows = state.to_gradio_chatbot()
+    if mark_images and rows:
+        rows[0][0] = rows[0][0].replace(LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER, IMAGE_TOKEN_VIS)
+    return state, rows, *_buttons(button)
+
+
+def _archive_images(images):
+    hashes = []
+    for img in images:
+        digest = hashlib.md5(img.tobytes()).hexdigest()
+        hashes.append(digest)
+        folder = Path(LOGDIR, "serve_images", f"{datetime.datetime.now():%Y-%m-%d}")
+        file = folder / (digest + ".jpg")
+        if not file.is_file():
+            folder.mkdir(parents=True, exist_ok=True)
+            img.save(file)
+    return hashes
+
+
+def _image_prompt(prompt, count):
+    auto, manual = AUTO_FILL_IM_TOKEN_HOLDER, LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER
+    counts = prompt.count(auto), prompt.count(manual)
+    if counts == (count, 0):
+        return prompt.replace(auto, LLAVA_DEFAULT_IMAGE_TOKEN)
+    if counts in ((count, count), (0, count)):
+        return prompt.replace(auto, "").replace(manual, LLAVA_DEFAULT_IMAGE_TOKEN)
+    return None
+
+
+def http_bot(state, model_selector, temperature, top_p, max_new_tokens, prompt_style_btn, request: gr.Request):
+    ip = request.client.host
+    logger.info(f"http_bot. ip: {ip}")
+    started = time.time()
     if state.skip_next:
-        # This generate call is skipped due to invalid inputs
-        yield (state, state.to_gradio_chatbot()) + (no_change_btn,) * BUTTON_LIST_LEN
+        yield _screen(state, no_change_btn)
         return
-    if len(state.messages) == state.offset + 2:
-        # First round of conversation
-        if "llava" in model_name.lower():
-            if "llama-2" in model_name.lower():
-                template_name = "llava_llama_2"
-            elif "v1" in model_name.lower():
-                if "mmtag" in model_name.lower():
-                    template_name = "v1_mmtag"
-                elif (
-                    "plain" in model_name.lower()
-                    and "finetune" not in model_name.lower()
-                ):
-                    template_name = "v1_mmtag"
-                else:
-                    template_name = "llava_v1"
-            elif "mpt" in model_name.lower():
-                template_name = "mpt"
-            else:
-                if "mmtag" in model_name.lower():
-                    template_name = "v0_mmtag"
-                elif (
-                    "plain" in model_name.lower()
-                    and "finetune" not in model_name.lower()
-                ):
-                    template_name = "v0_mmtag"
-                else:
-                    template_name = "llava_v0"
-        elif "mpt" in model_name:
-            template_name = "mpt_text"
-        elif "llama-2" in model_name:
-            template_name = "llama_2"
-        else:
-            template_name = "vicuna_v1"
-        if prompt_style_btn == "no-sys":
-            new_state = get_conversation(prompt_style_btn)
-        else:
-            new_state = conv_templates[template_name].copy()
-        new_state.append_message(new_state.roles[0], state.messages[-2][1])
-        new_state.append_message(new_state.roles[1], None)
-        state = new_state
-
-    # Query worker address
-    controller_url = args.controller_url
-    ret = requests.post(
-        controller_url + "/get_worker_address", json={"model": model_name}
-    )
-    worker_addr = ret.json()["address"]
-    logger.info(f"model_name: {model_name}, worker_addr: {worker_addr}")
-
-    # No available worker
-    if worker_addr == "":
-        state.messages[-1][-1] = server_error_msg
-        yield (
-            state,
-            state.to_gradio_chatbot(),
-            # disable_btn,
-            # disable_btn,
-            # disable_btn,
-            enable_btn,
-            enable_btn,
-        )
+    if len(state.messages) - state.offset == 2:
+        first = state.messages[-2][1]
+        style = "no-sys" if prompt_style_btn == "no-sys" else _model_style(model_selector)
+        state = conv_templates[style].copy()
+        _turn(state, first)
+    address = requests.post(f"{args.controller_url}/get_worker_address", json=dict(model=model_selector)).json()["address"]
+    logger.info(f"model_name: {model_selector}, worker_addr: {address}")
+    answer = state.messages[-1]
+    if not address:
+        answer[1] = server_error_msg
+        yield _screen(state, enable_btn)
         return
 
-    # Construct prompt
     prompt = state.get_prompt()
-
-    all_images = state.get_images(return_pil=True)
-    all_image_hash = [hashlib.md5(image.tobytes()).hexdigest() for image in all_images]
-    for image, hash in zip(all_images, all_image_hash):
-        t = datetime.datetime.now()
-        filename = os.path.join(
-            LOGDIR, "serve_images", f"{t.year}-{t.month:02d}-{t.day:02d}", f"{hash}.jpg"
-        )
-        if not os.path.isfile(filename):
-            os.makedirs(os.path.dirname(filename), exist_ok=True)
-            image.save(filename)
-
-    # Make requests
-    pload = {
-        "model": model_name,
-        "prompt": prompt,
-        "temperature": float(temperature),
-        "top_p": float(top_p),
-        "max_new_tokens": min(int(max_new_tokens), 1536),
-        "stop": (
-            state.sep
-            if state.sep_style in [SeparatorStyle.SINGLE, SeparatorStyle.MPT]
-            else state.sep2
-        ),
-        "images": f"List of {len(state.get_images())} images: {all_image_hash}",
-    }
-
-    image_num = len(state.get_images())
-    if image_num == 0:
-        state.messages[-1][
-            -1
-        ] = "**NO INPUT IMAGE RECEIVED BY THE SERVER. PLEASE CHECK YOUR INTERNET CONNECTION AND REFRESH THE PAGE.**"
-        yield (
-            state,
-            state.to_gradio_chatbot(),
-            # disable_btn,
-            # disable_btn,
-            # disable_btn,
-            enable_btn,
-            enable_btn,
-        )
-        return
-
-    count_auto_im_token = prompt.count(AUTO_FILL_IM_TOKEN_HOLDER)
-    count_manual_im_token = prompt.count(LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER)
-    if (count_auto_im_token == image_num) and (
-        count_manual_im_token == 0
-    ):  # Use default system prompt
-        prompt = prompt.replace(AUTO_FILL_IM_TOKEN_HOLDER, LLAVA_DEFAULT_IMAGE_TOKEN)
-    elif (count_auto_im_token == image_num) and (
-        count_manual_im_token == image_num
-    ):  # Use <image> token inserted by user
-        prompt = prompt.replace(AUTO_FILL_IM_TOKEN_HOLDER, "")
-        prompt = prompt.replace(
-            LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER, LLAVA_DEFAULT_IMAGE_TOKEN
-        )
-    elif (count_auto_im_token == 0) and (count_manual_im_token == image_num):
-        prompt = prompt.replace(
-            LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER, LLAVA_DEFAULT_IMAGE_TOKEN
-        )
+    digests = _archive_images(state.get_images(return_pil=True))
+    images = state.get_images()
+    if not images:
+        answer[1] = "**NO INPUT IMAGE RECEIVED BY THE SERVER. PLEASE CHECK YOUR INTERNET CONNECTION AND REFRESH THE PAGE.**"
     else:
-        state.messages[-1][
-            -1
-        ] = "**IMAGE NUM MISMATCHES IMAGE TOKEN PLACEHOLDER. PLEASE CHECK YOUR INPUT AND REFRESH THE PAGE.**"
-        yield (
-            state,
-            state.to_gradio_chatbot(),
-            # disable_btn,
-            # disable_btn,
-            # disable_btn,
-            enable_btn,
-            enable_btn,
-        )
+        prompt = _image_prompt(prompt, len(images))
+        if prompt is None:
+            answer[1] = "**IMAGE NUM MISMATCHES IMAGE TOKEN PLACEHOLDER. PLEASE CHECK YOUR INPUT AND REFRESH THE PAGE.**"
+    if not images or prompt is None:
+        yield _screen(state, enable_btn)
         return
-
-    pload["prompt"] = prompt
-    logger.info(f"==== request ====\n{pload}")
-    pload["images"] = state.get_images()
-
-    state.messages[-1][-1] = "▌"
-    ret = state.to_gradio_chatbot()
-    ret[0][0] = ret[0][0].replace(LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER, IMAGE_TOKEN_VIS)
-    yield (state, ret) + (disable_btn,) * BUTTON_LIST_LEN
-
+    stop = state.sep if state.sep_style in (SeparatorStyle.SINGLE, SeparatorStyle.MPT) else state.sep2
+    payload = dict(model=model_selector, prompt=prompt, temperature=float(temperature), top_p=float(top_p),
+                   max_new_tokens=min(1536, int(max_new_tokens)), stop=stop, images=f"List of {len(images)} images: {digests}")
+    logger.info(f"==== request ====\n{payload}")
+    payload["images"] = images
+    answer[1] = "▌"
+    yield _screen(state, disable_btn, True)
     try:
-        # Stream output
-        response = requests.post(
-            worker_addr + "/worker_generate_stream",
-            headers=headers,
-            json=pload,
-            stream=True,
-            timeout=10,
-        )
-        for chunk in response.iter_lines(decode_unicode=False, delimiter=b"\0"):
-            if chunk:
-                data = json.loads(chunk.decode())
-                if data["error_code"] == 0:
-                    output = data["text"][len(prompt) :].strip()
-                    state.messages[-1][-1] = output + "▌"
-                    ret = state.to_gradio_chatbot()
-                    ret[0][0] = ret[0][0].replace(
-                        LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER, IMAGE_TOKEN_VIS
-                    )
-                    yield (state, ret) + (disable_btn,) * BUTTON_LIST_LEN
-                else:
-                    output = data["text"] + f" (error_code: {data['error_code']})"
-                    state.messages[-1][-1] = output
-                    ret = state.to_gradio_chatbot()
-                    ret[0][0] = ret[0][0].replace(
-                        LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER, IMAGE_TOKEN_VIS
-                    )
-                    yield (state, ret) + (
-                        # disable_btn,
-                        # disable_btn,
-                        # disable_btn,
-                        enable_btn,
-                        enable_btn,
-                    )
-                    return
-                time.sleep(0.03)
-    except requests.exceptions.RequestException as e:
-        state.messages[-1][-1] = server_error_msg
-        yield (state, state.to_gradio_chatbot()) + (
-            # disable_btn,
-            # disable_btn,
-            # disable_btn,
-            enable_btn,
-            enable_btn,
-        )
+        reply = requests.post(f"{address}/worker_generate_stream", json=payload, stream=True, headers=headers, timeout=10)
+        for line in reply.iter_lines(decode_unicode=False, delimiter=b"\0"):
+            if not line:
+                continue
+            event = json.loads(line)
+            if event["error_code"]:
+                answer[1] = "{} (error_code: {})".format(event["text"], event["error_code"])
+                yield _screen(state, enable_btn, True)
+                return
+            answer[1] = event["text"][len(prompt):].strip() + "▌"
+            yield _screen(state, disable_btn, True)
+            time.sleep(.03)
+    except requests.exceptions.RequestException:
+        answer[1] = server_error_msg
+        yield _screen(state, enable_btn)
         return
-
-    state.messages[-1][-1] = state.messages[-1][-1][:-1]
-    ret = state.to_gradio_chatbot()
-    ret[0][0] = ret[0][0].replace(LLAVA_DEFAULT_IM_TOKEN_PLACE_HOLDER, IMAGE_TOKEN_VIS)
-    yield (state, ret) + (enable_btn,) * BUTTON_LIST_LEN
-
-    finish_tstamp = time.time()
-    logger.info(f"{output}")
-
-    with open(get_conv_log_filename(), "a") as fout:
-        data = {
-            "tstamp": round(finish_tstamp, 4),
-            "type": "chat",
-            "model": model_name,
-            "start": round(start_tstamp, 4),
-            "finish": round(finish_tstamp, 4),
-            "state": state.dict(),
-            "images": all_image_hash,
-            "ip": request.client.host,
-        }
-        fout.write(json.dumps(data) + "\n")
+    answer[1] = answer[1][:-1]
+    yield _screen(state, enable_btn, True)
+    finished = round(time.time(), 4)
+    logger.info(answer[1])
+    record = dict(tstamp=finished, type="chat", model=model_selector, start=round(started, 4), finish=finished,
+                  state=state.dict(), images=digests, ip=ip)
+    with open(get_conv_log_filename(), "a") as log:
+        print(json.dumps(record), file=log)
 
 
-title_markdown = """
+TITLE = r"""
 # VILA: On Pre-training for Visual Language Models
 [\[Paper\]](https://arxiv.org/abs/2312.07533)  [\[Github\]](https://github.com/NVlabs/VILA)
 ### Powered by [TinyChat](https://github.com/mit-han-lab/llm-awq/tree/main/tinychat) with 4-bit [AWQ](https://arxiv.org/abs/2306.00978).
 """
-
-tos_markdown = """
-### Terms of Use
+FOOTER = (
+    """### Terms of Use
 By using this service, users are required to agree to the following terms:
 The service is a research preview intended for non-commercial use only. It only provides limited safety measures and may generate offensive content. It must not be used for any illegal, harmful, violent, racist, or sexual purposes. The service may collect user dialogue data for future research.
 Please click the "Flag" button if you get any inappropriate answer! We will collect those to keep improving our moderator.
-For an optimal experience, please use desktop computers for this demo, as mobile devices may compromise its quality.
-"""
+For an optimal experience, please use desktop computers for this demo, as mobile devices may compromise its quality.""",
+    """### License
+The service is a research preview intended for non-commercial use only, subject to the model [License](https://github.com/facebookresearch/llama/blob/main/MODEL_CARD.md) of LLaMA, [Terms of Use](https://openai.com/policies/terms-of-use) of the data generated by OpenAI, and [Privacy Practices](https://chrome.google.com/webstore/detail/sharegpt-share-your-chatg/daiacboceoaocpibfodeljbdfacokfjb) of ShareGPT. Please contact us if you find any potential violation.""",
+    """### Acknowledgement
+This demo is inspired by [LLaVA](https://github.com/haotian-liu/LLaVA). We thank LLaVA for providing an elegant way to build the Gradio Web UI.""",
+)
 
 
-learn_more_markdown = """
-### License
-The service is a research preview intended for non-commercial use only, subject to the model [License](https://github.com/facebookresearch/llama/blob/main/MODEL_CARD.md) of LLaMA, [Terms of Use](https://openai.com/policies/terms-of-use) of the data generated by OpenAI, and [Privacy Practices](https://chrome.google.com/webstore/detail/sharegpt-share-your-chatg/daiacboceoaocpibfodeljbdfacokfjb) of ShareGPT. Please contact us if you find any potential violation.
-"""
+def _examples(state, images, video, textbox, style):
+    base = Path(__file__).resolve().parent / "examples"
 
-ack_markdown = """
-### Acknowledgement
-This demo is inspired by [LLaVA](https://github.com/haotian-liu/LLaVA). We thank LLaVA for providing an elegant way to build the Gradio Web UI.          
-"""
+    def show(label, files, question, components, callback):
+        example = [str(base / file) for file in files] + [question]
+        gr.Examples(examples=[example], label=label, inputs=[*components, textbox],
+                    fn=callback, outputs=[state, *images, video, style], run_on_click=True)
 
-block_css = """
-
-#buttons button {
-    min-width: min(120px,100%);
-}
-
-"""
+    show("Video Example", ["video/qZDF__7LNKc.4.mp4"], "Elaborate on the visual and narrative elements of the video in detail.",
+         [video], clear_after_click_example_1_video)
+    singles = [
+        ("pedestrain.png", "What is the person in the center of the image doing?"),
+        ("car_repair.png", "What is the brand of the silver car in the image?"),
+        ("CPR.jpg", "What are the people doing in this image?"),
+        ("Wall_fissure.png", "What are the likely service needed for this building?"),
+        ("animal_blocking.png", "What is unusual in this image?"),
+        ("windmill_people.png", "Can you describe what is happening?"),
+    ]
+    for i in range(0, len(singles), 2):
+        with gr.Row(equal_height=True):
+            for j in (i, i + 1):
+                file, question = singles[j]
+                with gr.Column(scale=1, min_width=50):
+                    show(f"Image Example {j + 1}", [file], "<image> " + question, images[:1], clear_after_click_example_1_image)
+    multiple = [
+        (["climate_change/climate_change_1.png", "climate_change/climate_change_2.png"],
+         "<image> <image> What is the implication of temperature based on this image?"),
+        ([f"palms/palm{i}.png" for i in (1, 2, 3)], "8:15am: <image> 12:45pm: <image> 16:00pm: <image> When did I have lunch and what did I eat for lunch?"),
+        ([f"golf/Golfman{i}.png" for i in (1, 2, 3)], "<image> <image> <image> What happens to the man after hitting the ball? And why does it happen?"),
+    ]
+    for i, (files, question) in enumerate(multiple, 1):
+        callback = clear_after_click_example_2_image if len(files) == 2 else clear_after_click_example_3_image
+        show(f"Multi-image Example {i}", files, question, images[:len(files)], callback)
+    icl = [
+        ("icl-logo", ["google.webp", "apple.jpg", "nvidia.png"], "<image> is famous for its search engine. <image> is famous for Mac and iPhone. <image> "),
+        ("icl-building", ["csail_building.jpeg", "Toronto_Tower.jpeg", "Golden_State_Bridge.jpeg"], "<image> Boston. <image> Toronto. <image> "),
+        ("arts", ["sunflowers.jpg", "the_persistence_of_memory.png", "impression_sunrise.png"], "<image> Vincent Van Gogh. <image> Salvador Dalí. <image>"),
+    ]
+    for i, (folder, files, question) in enumerate(icl, 1):
+        show(f"In-context Learning Example {i} (Please switch the prompt style to 'no-sys')",
+             [f"{folder}/{file}" for file in files], question, images, clear_after_click_example_3_image_icl)
 
 
 def build_demo(embed_mode):
-    textbox = gr.Textbox(
-        show_label=False, placeholder="Enter text and press ENTER", container=False
-    )
-    with gr.Blocks(
-        title="VILA on TinyChat", theme=gr.themes.Default(), css=block_css
-    ) as demo:
+    with gr.Blocks(title="VILA on TinyChat", css="#buttons button {min-width:min(120px,100%)}", theme=gr.themes.Default()) as ui:
         state = gr.State()
-
         if not embed_mode:
-            gr.Markdown(title_markdown)
-
+            gr.Markdown(TITLE)
         with gr.Row():
             with gr.Column(scale=8):
                 with gr.Row():
-                    imagebox = gr.Image(type="pil")
-                    imagebox_2 = gr.Image(type="pil")
-                    imagebox_3 = gr.Image(type="pil")
-                    videobox = gr.Video(label="1 video = 8 frames")
-                image_process_mode = gr.Radio(
-                    ["Crop", "Resize", "Pad", "Default"],
-                    value="Default",
-                    label="Preprocess for non-square image",
-                    visible=False,
-                )
-                # imagebox_out = gr.Image(height=150)
+                    images = [gr.Image(type="pil") for _ in range(3)]
+                    video = gr.Video(label="1 video = 8 frames")
+                processing = gr.Radio(["Crop", "Resize", "Pad", "Default"], value="Default",
+                                      label="Preprocess for non-square image", visible=False)
                 with gr.Row():
                     with gr.Column(scale=5):
-                        textbox.render()
-                    with gr.Column(scale=1, min_width=100):
-                        submit_btn = gr.Button(value="Send", variant="primary")
-                    with gr.Column(scale=1, min_width=100):
-                        clear_btn = gr.Button(
-                            value="🗑️  Clear", variant="primary", interactive=False
-                        )
-                    with gr.Column(scale=1, min_width=100):
-                        regenerate_btn = gr.Button(
-                            value="🔄  Retry", variant="primary", interactive=False
-                        )
-                with gr.Row():
-                    gr.Markdown(
-                        "### *** Before changing the current images, uploading new images or switching the prompt style, please click the clear button."
-                    )
-                chatbot = gr.Chatbot(
-                    elem_id="chatbot", label="TinyChat Assistant", height=550
-                )
-
+                        textbox = gr.Textbox(show_label=False, placeholder="Enter text and press ENTER", container=False)
+                    buttons = []
+                    for title in ("Send", "🗑️  Clear", "🔄  Retry"):
+                        with gr.Column(scale=1, min_width=100):
+                            buttons.append(gr.Button(title, variant="primary", interactive=title == "Send"))
+                    submit, clear, retry = buttons
+                gr.Markdown("### *** Before changing the current images, uploading new images or switching the prompt style, please click the clear button.")
+                chat = gr.Chatbot(elem_id="chatbot", label="TinyChat Assistant", height=550)
             with gr.Column(scale=4):
                 with gr.Row(equal_height=True):
                     with gr.Column(scale=1, min_width=50):
-                        model_selector = gr.Dropdown(
-                            choices=models,
-                            value=models[0] if len(models) > 0 else "",
-                            label="Model",
-                            interactive=True,
-                            show_label=True,
-                            container=False,
-                        )
+                        model = gr.Dropdown(choices=models, value=next(iter(models), ""), label="Model", interactive=True,
+                                            show_label=True, container=False)
                     with gr.Column(scale=1, min_width=50):
-                        prompt_style_btn = gr.Radio(
-                            ["default", "no-sys"],
-                            label="Prompt style",
-                            value="default",
-                            interactive=True,
-                        )
-
-                # with gr.Row():
-                # with gr.Column(scale=1, min_width=50):
-                #     im_submit_btn = gr.Button(value="Add image", variant="primary")
-                # with gr.Column(scale=1, min_width=50):
-                #     submit_btn_1 = gr.Button(value="Send", variant="primary")
-
-                cur_dir = os.path.dirname(os.path.abspath(__file__))
-                with gr.Row(equal_height=True):
-                    gr.Examples(
-                        examples=[
-                            [
-                                f"{cur_dir}/examples/video/qZDF__7LNKc.4.mp4",
-                                "Elaborate on the visual and narrative elements of the video in detail.",
-                            ],
-                        ],
-                        label="Video Example",
-                        inputs=[videobox, textbox],
-                        fn=clear_after_click_example_1_video,
-                        outputs=[
-                            state,
-                            imagebox,
-                            imagebox_2,
-                            imagebox_3,
-                            videobox,
-                            prompt_style_btn,
-                        ],
-                        run_on_click=True,
-                    )
-                with gr.Row(equal_height=True):
-                    with gr.Column(scale=1, min_width=50):
-                        gr.Examples(
-                            examples=[
-                                [
-                                    f"{cur_dir}/examples/pedestrain.png",
-                                    "<image> What is the person in the center of the image doing?",
-                                ],
-                            ],
-                            label="Image Example 1",
-                            inputs=[imagebox, textbox],
-                            fn=clear_after_click_example_1_image,
-                            outputs=[
-                                state,
-                                imagebox,
-                                imagebox_2,
-                                imagebox_3,
-                                videobox,
-                                prompt_style_btn,
-                            ],
-                            run_on_click=True,
-                        )
-                    with gr.Column(scale=1, min_width=50):
-                        gr.Examples(
-                            examples=[
-                                [
-                                    f"{cur_dir}/examples/car_repair.png",
-                                    "<image> What is the brand of the silver car in the image?",
-                                ],
-                            ],
-                            label="Image Example 2",
-                            inputs=[imagebox, textbox],
-                            fn=clear_after_click_example_1_image,
-                            outputs=[
-                                state,
-                                imagebox,
-                                imagebox_2,
-                                imagebox_3,
-                                videobox,
-                                prompt_style_btn,
-                            ],
-                            run_on_click=True,
-                        )
-                with gr.Row(equal_height=True):
-                    with gr.Column(scale=1, min_width=50):
-                        gr.Examples(
-                            examples=[
-                                [
-                                    f"{cur_dir}/examples/CPR.jpg",
-                                    "<image> What are the people doing in this image?",
-                                ],
-                            ],
-                            label="Image Example 3",
-                            inputs=[imagebox, textbox],
-                            fn=clear_after_click_example_1_image,
-                            outputs=[
-                                state,
-                                imagebox,
-                                imagebox_2,
-                                imagebox_3,
-                                videobox,
-                                prompt_style_btn,
-                            ],
-                            run_on_click=True,
-                        )
-                    with gr.Column(scale=1, min_width=50):
-                        gr.Examples(
-                            examples=[
-                                [
-                                    f"{cur_dir}/examples/Wall_fissure.png",
-                                    "<image> What are the likely service needed for this building?",
-                                ],
-                            ],
-                            label="Image Example 4",
-                            inputs=[imagebox, textbox],
-                            fn=clear_after_click_example_1_image,
-                            outputs=[
-                                state,
-                                imagebox,
-                                imagebox_2,
-                                imagebox_3,
-                                videobox,
-                                prompt_style_btn,
-                            ],
-                            run_on_click=True,
-                        )
-
-                with gr.Row(equal_height=True):
-                    with gr.Column(scale=1, min_width=50):
-                        gr.Examples(
-                            examples=[
-                                [
-                                    f"{cur_dir}/examples/animal_blocking.png",
-                                    "<image> What is unusual in this image?",
-                                ],
-                            ],
-                            label="Image Example 5",
-                            inputs=[imagebox, textbox],
-                            fn=clear_after_click_example_1_image,
-                            outputs=[
-                                state,
-                                imagebox,
-                                imagebox_2,
-                                imagebox_3,
-                                videobox,
-                                prompt_style_btn,
-                            ],
-                            run_on_click=True,
-                        )
-                    with gr.Column(scale=1, min_width=50):
-                        gr.Examples(
-                            examples=[
-                                [
-                                    f"{cur_dir}/examples/windmill_people.png",
-                                    "<image> Can you describe what is happening?",
-                                ],
-                            ],
-                            label="Image Example 6",
-                            inputs=[imagebox, textbox],
-                            fn=clear_after_click_example_1_image,
-                            outputs=[
-                                state,
-                                imagebox,
-                                imagebox_2,
-                                imagebox_3,
-                                videobox,
-                                prompt_style_btn,
-                            ],
-                            run_on_click=True,
-                        )
-
-                gr.Examples(
-                    examples=[
-                        [
-                            f"{cur_dir}/examples/climate_change/climate_change_1.png",
-                            f"{cur_dir}/examples/climate_change/climate_change_2.png",
-                            "<image> <image> What is the implication of temperature based on this image?",
-                        ],
-                    ],
-                    inputs=[imagebox, imagebox_2, textbox],
-                    label="Multi-image Example 1",
-                    fn=clear_after_click_example_2_image,
-                    outputs=[
-                        state,
-                        imagebox,
-                        imagebox_2,
-                        imagebox_3,
-                        videobox,
-                        prompt_style_btn,
-                    ],
-                    run_on_click=True,
-                )
-
-                gr.Examples(
-                    examples=[
-                        [
-                            f"{cur_dir}/examples/palms/palm1.png",
-                            f"{cur_dir}/examples/palms/palm2.png",
-                            f"{cur_dir}/examples/palms/palm3.png",
-                            "8:15am: <image> 12:45pm: <image> 16:00pm: <image> When did I have lunch and what did I eat for lunch?",
-                        ],
-                    ],
-                    inputs=[imagebox, imagebox_2, imagebox_3, textbox],
-                    label="Multi-image Example 2",
-                    fn=clear_after_click_example_3_image,
-                    outputs=[
-                        state,
-                        imagebox,
-                        imagebox_2,
-                        imagebox_3,
-                        videobox,
-                        prompt_style_btn,
-                    ],
-                    run_on_click=True,
-                )
-
-                gr.Examples(
-                    examples=[
-                        [
-                            f"{cur_dir}/examples/golf/Golfman1.png",
-                            f"{cur_dir}/examples/golf/Golfman2.png",
-                            f"{cur_dir}/examples/golf/Golfman3.png",
-                            "<image> <image> <image> What happens to the man after hitting the ball? And why does it happen?",
-                        ],
-                    ],
-                    inputs=[imagebox, imagebox_2, imagebox_3, textbox],
-                    label="Multi-image Example 3",
-                    fn=clear_after_click_example_3_image,
-                    outputs=[
-                        state,
-                        imagebox,
-                        imagebox_2,
-                        imagebox_3,
-                        videobox,
-                        prompt_style_btn,
-                    ],
-                    run_on_click=True,
-                )
-
-                gr.Examples(
-                    examples=[
-                        [
-                            f"{cur_dir}/examples/icl-logo/google.webp",
-                            f"{cur_dir}/examples/icl-logo/apple.jpg",
-                            f"{cur_dir}/examples/icl-logo/nvidia.png",
-                            "<image> is famous for its search engine. <image> is famous for Mac and iPhone. <image> ",
-                        ],
-                    ],
-                    inputs=[imagebox, imagebox_2, imagebox_3, textbox],
-                    label="In-context Learning Example 1 (Please switch the prompt style to 'no-sys')",
-                    fn=clear_after_click_example_3_image_icl,
-                    outputs=[
-                        state,
-                        imagebox,
-                        imagebox_2,
-                        imagebox_3,
-                        videobox,
-                        prompt_style_btn,
-                    ],
-                    run_on_click=True,
-                )
-
-                gr.Examples(
-                    examples=[
-                        [
-                            f"{cur_dir}/examples/icl-building/csail_building.jpeg",
-                            f"{cur_dir}/examples/icl-building/Toronto_Tower.jpeg",
-                            f"{cur_dir}/examples/icl-building/Golden_State_Bridge.jpeg",
-                            "<image> Boston. <image> Toronto. <image> ",
-                        ],
-                    ],
-                    inputs=[imagebox, imagebox_2, imagebox_3, textbox],
-                    label="In-context Learning Example 2 (Please switch the prompt style to 'no-sys')",
-                    fn=clear_after_click_example_3_image_icl,
-                    outputs=[
-                        state,
-                        imagebox,
-                        imagebox_2,
-                        imagebox_3,
-                        videobox,
-                        prompt_style_btn,
-                    ],
-                    run_on_click=True,
-                )
-
-                gr.Examples(
-                    examples=[
-                        [
-                            f"{cur_dir}/examples/arts/sunflowers.jpg",
-                            f"{cur_dir}/examples/arts/the_persistence_of_memory.png",
-                            f"{cur_dir}/examples/arts/impression_sunrise.png",
-                            "<image> Vincent Van Gogh. <image> Salvador Dalí. <image>",
-                        ],
-                    ],
-                    inputs=[imagebox, imagebox_2, imagebox_3, textbox],
-                    label="In-context Learning Example 3 (Please switch the prompt style to 'no-sys')",
-                    fn=clear_after_click_example_3_image_icl,
-                    outputs=[
-                        state,
-                        imagebox,
-                        imagebox_2,
-                        imagebox_3,
-                        videobox,
-                        prompt_style_btn,
-                    ],
-                    run_on_click=True,
-                )
-
-                with gr.Accordion("Parameters", open=False) as parameter_row:
-                    temperature = gr.Slider(
-                        minimum=0.0,
-                        maximum=1.0,
-                        value=0.2,
-                        step=0.1,
-                        interactive=True,
-                        label="Temperature",
-                    )
-                    top_p = gr.Slider(
-                        minimum=0.0,
-                        maximum=1.0,
-                        value=1.0,
-                        step=0.1,
-                        interactive=True,
-                        label="Top P",
-                    )
-                    max_output_tokens = gr.Slider(
-                        minimum=0,
-                        maximum=1024,
-                        value=512,
-                        step=64,
-                        interactive=True,
-                        label="Max output tokens",
-                    )
-
-                # with gr.Row(elem_id="buttons") as button_row:
-                # upvote_btn = gr.Button(value="👍  Upvote", interactive=False)
-                # downvote_btn = gr.Button(value="👎  Downvote", interactive=False)
-                # flag_btn = gr.Button(value="⚠️  Flag", interactive=False)
-                # stop_btn = gr.Button(value="⏹️  Stop Generation", interactive=False)
-                # regenerate_btn = gr.Button(value="🔄  Regenerate", interactive=False)
-
+                        style = gr.Radio(["default", "no-sys"], label="Prompt style", value="default", interactive=True)
+                _examples(state, images, video, textbox, style)
+                with gr.Accordion("Parameters", open=False):
+                    params = [gr.Slider(minimum=0, maximum=maximum, value=value, step=step, label=label, interactive=True)
+                              for label, maximum, value, step in (("Temperature", 1.0, .2, .1), ("Top P", 1.0, 1.0, .1),
+                                                                   ("Max output tokens", 1024, 512, 64))]
         if not embed_mode:
-            gr.Markdown(tos_markdown)
-            gr.Markdown(learn_more_markdown)
-            gr.Markdown(ack_markdown)
-        url_params = gr.JSON(visible=False)
-
-        # Register listeners
-        # btn_list = [upvote_btn, downvote_btn, flag_btn, regenerate_btn, clear_btn]
-        btn_list = [regenerate_btn, clear_btn]
-
-        # upvote_btn.click(
-        #     upvote_last_response,
-        #     [state, model_selector],
-        #     [textbox, upvote_btn, downvote_btn, flag_btn],
-        #     queue=False,
-        # )
-        # downvote_btn.click(
-        #     downvote_last_response,
-        #     [state, model_selector],
-        #     [textbox, upvote_btn, downvote_btn, flag_btn],
-        #     queue=False,
-        # )
-        # flag_btn.click(
-        #     flag_last_response,
-        #     [state, model_selector],
-        #     [textbox, upvote_btn, downvote_btn, flag_btn],
-        #     queue=False,
-        # )
-
-        regenerate_btn.click(
-            regenerate,
-            [state, image_process_mode],
-            [state, chatbot, textbox] + btn_list,
-            queue=False,
-        ).then(
-            http_bot,
-            [
-                state,
-                model_selector,
-                temperature,
-                top_p,
-                max_output_tokens,
-                prompt_style_btn,
-            ],
-            [state, chatbot] + btn_list,
-        )
-
-        prompt_style_btn.change(
-            change_prompt_style, [state, prompt_style_btn], [state], queue=False
-        )
-
-        clear_btn.click(
-            clear_history,
-            [prompt_style_btn],
-            [state, chatbot, textbox, imagebox, imagebox_2, imagebox_3, videobox]
-            + btn_list,
-            queue=False,
-        )
-
-        # textbox.submit(
-        #     add_text,
-        #     [state, textbox, imagebox, image_process_mode],
-        #     [state, chatbot, textbox, imagebox] + btn_list,
-        #     queue=False
-        # ).then(
-        #     http_bot,
-        #     [state, model_selector, temperature, top_p, max_output_tokens],
-        #     [state, chatbot] + btn_list
-        # )
-
-        # im_submit_btn.click(
-        #     mirror,
-        #     inputs=[imagebox],
-        #     outputs=[imagebox_out]
-        # ).then(
-        #     add_image,
-        #     [state, imagebox, image_process_mode],
-        #     [state, imagebox] + btn_list,
-        #     queue=False
-        # )
-
-        textbox.submit(
-            clear_text_history, [state, prompt_style_btn], [state, chatbot], queue=False
-        ).then(
-            add_images,
-            [state, imagebox, imagebox_2, imagebox_3, videobox, image_process_mode],
-            [state],
-            queue=False,
-        ).then(
-            add_text_only, [state, textbox], [state, textbox] + btn_list, queue=False
-        ).then(
-            http_bot,
-            [
-                state,
-                model_selector,
-                temperature,
-                top_p,
-                max_output_tokens,
-                prompt_style_btn,
-            ],
-            [state, chatbot] + btn_list,
-        )
-
-        submit_btn.click(
-            clear_text_history, [state, prompt_style_btn], [state, chatbot], queue=False
-        ).then(
-            add_images,
-            [state, imagebox, imagebox_2, imagebox_3, videobox, image_process_mode],
-            [state],
-            queue=False,
-        ).then(
-            add_text_only, [state, textbox], [state, textbox] + btn_list, queue=False
-        ).then(
-            http_bot,
-            [
-                state,
-                model_selector,
-                temperature,
-                top_p,
-                max_output_tokens,
-                prompt_style_btn,
-            ],
-            [state, chatbot] + btn_list,
-        )
-
+            for section in FOOTER:
+                gr.Markdown(section)
+        url = gr.JSON(visible=False)
+        widgets = [retry, clear]
+        bot_args = [state, model, *params, style]
+        out = [state, chat, *widgets]
+        retry.click(regenerate, [state, processing], [state, chat, textbox, *widgets], queue=False).then(http_bot, bot_args, out)
+        style.change(change_prompt_style, [state, style], [state], queue=False)
+        clear.click(clear_history, [style], [state, chat, textbox, *images, video, *widgets], queue=False)
+        for action in (textbox.submit, submit.click):
+            event = action(clear_text_history, [state, style], [state, chat], queue=False)
+            event = event.then(add_images, [state, *images, video, processing], [state], queue=False)
+            event = event.then(add_text_only, [state, textbox], [state, textbox, *widgets], queue=False)
+            event.then(http_bot, bot_args, out)
         if args.model_list_mode == "once":
-            demo.load(
-                load_demo,
-                [url_params, prompt_style_btn],
-                [state, model_selector],
-                _js=get_window_url_params,
-                queue=False,
-            )
+            ui.load(load_demo, [url, style], [state, model], queue=False,
+                    _js="() => { const params = Object.fromEntries(new URLSearchParams(window.location.search)); console.log(params); return params; }")
         elif args.model_list_mode == "reload":
-            demo.load(
-                load_demo_refresh_model_list,
-                [prompt_style_btn],
-                [state, model_selector],
-                queue=False,
-            )
+            ui.load(load_demo_refresh_model_list, [style], [state, model], queue=False)
         else:
             raise ValueError(f"Unknown model list mode: {args.model_list_mode}")
-
-    return demo
+    return ui
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host", type=str, default="0.0.0.0")
-    parser.add_argument("--port", type=int)
-    parser.add_argument("--controller-url", type=str, default="http://localhost:21001")
-    parser.add_argument("--concurrency-count", type=int, default=10)
-    parser.add_argument(
-        "--model-list-mode", type=str, default="once", choices=["once", "reload"]
-    )
-    parser.add_argument("--share", action="store_true")
-    parser.add_argument("--moderate", action="store_true")
-    parser.add_argument("--embed", action="store_true")
-    parser.add_argument(
-        "--auto-pad-image-token",
-        action="store_true",
-        help="Automatically pad <image> token to the before of the prompt if no user inputs.",
-    )
-    # NOTE: For single image input, we still auto pad <image> token even if the --auto-pad-image-token is False
-    args = parser.parse_args()
     logger.info(f"args: {args}")
-
     models = get_model_list()
-
     logger.info(args)
-    demo = build_demo(args.embed)
-    demo.queue(concurrency_count=args.concurrency_count, api_open=False).launch(
-        server_name=args.host, server_port=args.port, share=args.share
-    )
+    build_demo(args.embed).queue(concurrency_count=args.concurrency_count, api_open=False).launch(
+        server_name=args.host, server_port=args.port, share=args.share)

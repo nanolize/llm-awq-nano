@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **This repository is a [*nanolized*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`mit-han-lab/llm-awq`](https://github.com/mit-han-lab/llm-awq/tree/d6e797a42b9ef7778de8ee2352116e0f48a78d61)** (`d6e797a4`).
+> **−49.8% rewritten tokens** (`136,902 → 68,728`; **−50.1%** source-only; Python `16,857 → 6,890` lines, `−59.1%`) · **9 / 9 capabilities kept** (CUDA extension verbatim) · **35 / 35 frozen behavior checks pass** · **12 / 12 RTX 5090 performance criteria pass**
+>
+> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, RTX 5090 & H100 verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nanolize.github.io/nanolize-project-page/results/llm-awq/)**.
+> The original upstream README is preserved below.
+
+---
+
 # AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration 
 [[Paper](https://arxiv.org/abs/2306.00978)][[Website](https://hanlab.mit.edu/projects/awq)]
 
@@ -90,7 +99,7 @@ Check out [TinyChat](tinychat), which offers a turn-key solution for **on-device
 
 ## Helpful Links
 
-- [VILA online demo](vila.hanlab.ai): Visual Language Models efficiently supported by AWQ & TinyChat.
+- [VILA online demo](https://vila.hanlab.ai): Visual Language Models efficiently supported by AWQ & TinyChat.
 - [LLM on the Edge](https://github.com/mit-han-lab/llm-awq/tree/nv_laptop?tab=readme-ov-file#install): AWQ and TinyChat support edge GPUs such as NVIDIA Jetson Orin.
 - [VLMs on Laptop](https://github.com/mit-han-lab/llm-awq/tree/nv_laptop?tab=readme-ov-file#run-vila-on-laptop): Follow the instructions to deploy VLMs on NVIDIA Laptops with TinyChat.
 - [Gradio Server](https://github.com/mit-han-lab/llm-awq/tree/nv_laptop/tinychat/serve#gradio-demo-vila-with-tinychat): Try to build your own VLM online demo with AWQ and TinyChat!

@@ -1,213 +1,119 @@
-import torch
 import gc
 import time
-
+import torch
 from transformers.generation.logits_process import (
-    LogitsProcessorList,
-    RepetitionPenaltyLogitsProcessor,
-    TemperatureLogitsWarper,
-    TopKLogitsWarper,
-    TopPLogitsWarper,
+    LogitsProcessorList, RepetitionPenaltyLogitsProcessor, TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper,
 )
 
-context_tokens = 0
-context_time = 0.0
-total_tokens = 0
-generation_time_list = []
+context_tokens, context_time, total_tokens, generation_time_list = 0, 0., 0, []
 
 
-def prepare_logits_processor(
-    temperature: float, repetition_penalty: float, top_p: float, top_k: int
-) -> LogitsProcessorList:
-    processor_list = LogitsProcessorList()
-    # TemperatureLogitsWarper doesn't accept 0.0, 1.0 makes it a no-op so we skip two cases.
-    if temperature >= 1e-5 and temperature != 1.0:
-        processor_list.append(TemperatureLogitsWarper(temperature))
-    if repetition_penalty > 1.0:
-        processor_list.append(RepetitionPenaltyLogitsProcessor(repetition_penalty))
-    if 1e-8 <= top_p < 1.0:
-        processor_list.append(TopPLogitsWarper(top_p))
+def prepare_logits_processor(temperature, repetition_penalty, top_p, top_k, min_tokens_to_keep=1):
+    filters = LogitsProcessorList()
+    if temperature != 1 and temperature >= 1e-5:
+        filters.append(TemperatureLogitsWarper(temperature))
+    if repetition_penalty > 1:
+        filters.append(RepetitionPenaltyLogitsProcessor(repetition_penalty))
+    if 1e-8 <= top_p < 1:
+        filters.append(TopPLogitsWarper(top_p))
     if top_k > 0:
-        processor_list.append(TopKLogitsWarper(top_k))
-    return processor_list
+        filters.append(TopKLogitsWarper(top_k, min_tokens_to_keep=min_tokens_to_keep))
+    return filters
 
 
 @torch.inference_mode()
-def StreamGenerator(
-    model,
-    tokenizer,
-    input: str,
-    start_pos: int,
-    gen_params: dict,
-    device: str = "cuda:0",
-    stream_interval: int = 2,
-    echo: bool = False,
-    stop_token_ids=[],
-    chunk_prefilling=False,
-    quant_llm=False,
-):
-    if chunk_prefilling and start_pos != 0:
-        input_ids = tokenizer(input).input_ids[
-            1:
-        ]  # tokenizer will add a <s> at the beginning, so to delete it (important for chunk_prefilling)
-    else:
-        input_ids = tokenizer(input)["input_ids"]
-    input_echo_len = len(input_ids)
-    output_ids = list(input_ids)
-    len_input = len(input)
-
-    if gen_params.top_k <= 0:
-        top_k = gen_params.n_vocab
-    else:
-        top_k = gen_params.top_k
-    logits_processor = prepare_logits_processor(
-        gen_params.temp, gen_params.repeat_penalty, gen_params.top_p, top_k
-    )
-
-    past_key_values = out = None
-    stop_token_ids.append(tokenizer.eos_token_id)
-    max_new_tokens = gen_params.n_predict
-    for i in range(max_new_tokens):
+def stream(ids, tokenizer, params, device, interval, echo, stop, step, stats, *, media=False, llava=False):
+    history = list(ids)
+    prompt_len = len(history)
+    filters = prepare_logits_processor(params.temp, 1. if media or llava else params.repeat_penalty, params.top_p,
+                                       params.top_k if params.top_k > 0 else params.n_vocab)
+    stop.append(tokenizer.eos_token_id)
+    for index in range(params.n_predict):
         torch.cuda.synchronize()
-        t_st = time.time()
-
-        if i == 0:
-            inputs = torch.as_tensor([input_ids], device=device)
+        start = time.time()
+        if index:
+            inputs = torch.tensor([[token]], device=device)
         else:
-            inputs = torch.as_tensor([[token]], device=device)
-
-        if (
-            "llama" not in model.__class__.__name__.lower()
-            and "mpt" not in model.__class__.__name__.lower()
-            and "falcon" not in model.__class__.__name__.lower()
-            and "qwen" not in model.__class__.__name__.lower()
-            and "internvl" not in model.__class__.__name__.lower()
-        ):
-            if i == 0:  # Context Stage
-                # out = model(inputs, use_cache=True)
-                out = model(inputs)
-                logits = out.logits
-                past_key_values = out.past_key_values
-            else:
-                out = model(
-                    input_ids=inputs,
-                    use_cache=True,
-                    past_key_values=past_key_values,
-                )
-                logits = out.logits
-                past_key_values = out.past_key_values
-        else:
-            if (
-                "llama" in model.__class__.__name__.lower()
-                or "qwen" in model.__class__.__name__.lower()
-                or "internvl" in model.__class__.__name__.lower()
-            ) and not quant_llm:
-                out = model(
-                    inputs,
-                    start_pos=start_pos,
-                    chunk_prefilling=chunk_prefilling,
-                    quant=quant_llm,
-                )
-            else:
-                out = model(
-                    inputs, start_pos=start_pos, chunk_prefilling=chunk_prefilling
-                )
-            start_pos += inputs.shape[1]
-            logits = out
+            inputs = ids if llava else torch.as_tensor([ids], device=device)
+        logits, consumed = step(inputs, index)
         torch.cuda.synchronize()
-        t_ed = time.time()
-
-        # Processing the logits
-        if logits_processor:
-            if gen_params.repeat_penalty > 1.0:
-                tmp_output_ids = torch.as_tensor([output_ids], device=logits.device)
-            else:
-                tmp_output_ids = None
-            last_token_logits = logits_processor(tmp_output_ids, logits[:, -1, :])[0]
+        duration = time.time() - start
+        if media:
+            infinite = logits.isinf().sum().item()
+            if infinite:
+                print(f"{infinite} of {logits.numel()}")
+                print("{},{}".format(logits.max(), logits.min()))
+        scores = logits[:, -1]
+        if filters:
+            previous = None
+            if params.repeat_penalty > 1:
+                previous = ids if llava else torch.as_tensor([history], device=logits.device)
+            scores = filters(previous, scores)[0]
+        elif not (media or llava):
+            scores = scores[0]
+        if params.temp < 1e-5 or params.top_p < 1e-8:
+            token = int(scores.argmax())
+            if llava:
+                print(token)
         else:
-            last_token_logits = logits[0, -1, :]
-        if gen_params.temp < 1e-5 or gen_params.top_p < 1e-8:  # greedy
-            token = int(torch.argmax(last_token_logits))
+            prob = (scores.float() if media else scores).softmax(-1)
+            if media and not prob.isfinite().all():
+                print("[Error] Invalid probabilities detected (Inf/Nan exists). Saving the tensor and exiting...")
+                torch.save(scores, "last_token_logits.pt")
+                raise SystemExit
+            token = int(prob.multinomial(1))
+        history.append(token)
+        if index == 0:
+            stats.update(context_tokens=consumed, context_time=duration, generation_time_list=[])
         else:
-            probs = torch.softmax(last_token_logits, dim=-1)
-            token = int(torch.multinomial(probs, num_samples=1))
-        output_ids.append(token)
-
-        global context_time
-        global context_tokens
-        global total_tokens
-        global generation_time_list
-        if i == 0:
-            context_time = t_ed - t_st
-            context_tokens = inputs.shape[1]
-            generation_time_list = []
-        else:
-            generation_time_list.append(t_ed - t_st)
-
-        if token in stop_token_ids:
-            stopped = True
-        else:
-            stopped = False
-
-        if i % stream_interval == 0 or i == max_new_tokens - 1 or stopped:
-            if echo:
-                tmp_output_ids = output_ids
-                rfind_start = len_input
-            else:
-                tmp_output_ids = output_ids[input_echo_len:]
-                rfind_start = 0
-
-            output = tokenizer.decode(
-                tmp_output_ids,
-                skip_special_tokens=True,
-                spaces_between_special_tokens=False,
-            )
-
-            partially_stopped = False
-
-            # prevent yielding partial stop sequence
-            if not partially_stopped:
-                yield {
-                    "text": output,
-                    "usage": {
-                        "prompt_tokens": input_echo_len,
-                        "completion_tokens": i,
-                        "total_tokens": input_echo_len + i,
-                    },
-                    "finish_reason": None,
-                    "timing": None,
-                }
-
-        if stopped:
+            stats["generation_time_list"].append(duration)
+        done = token in stop
+        if done or index % interval == 0 or index + 1 == params.n_predict:
+            decoded = tokenizer.decode(history if echo else history[prompt_len:], skip_special_tokens=True,
+                                       spaces_between_special_tokens=False)
+            usage = dict(prompt_tokens=prompt_len, completion_tokens=index, total_tokens=prompt_len+index)
+            yield dict(text=decoded, usage=usage.copy(), finish_reason=None, timing=None)
+        if done:
             break
-
-    # finish stream event, which contains finish reason
-    if i == max_new_tokens - 1:
-        finish_reason = "length"
-    elif stopped:
-        finish_reason = "stop"
-    else:
-        finish_reason = None
-
-    total_tokens = context_tokens + len(generation_time_list)
-    yield {
-        "text": output,
-        "usage": {
-            "prompt_tokens": input_echo_len,
-            "completion_tokens": i,
-            "total_tokens": input_echo_len + i,
-        },
-        "finish_reason": finish_reason,
-        "timing": {
-            "context_tokens": context_tokens,
-            "context_time": context_time,
-            "total_tokens": total_tokens,
-            "generation_time_list": generation_time_list,
-        },
-    }
-
-    del past_key_values, out
+    reason = "length" if index + 1 == params.n_predict else "stop"
+    stats["total_tokens"] = stats["context_tokens"] + len(stats["generation_time_list"])
+    timing = {key: stats[key] for key in ("context_time", "context_tokens", "total_tokens", "generation_time_list")}
+    yield dict(text=decoded, usage=usage, finish_reason=reason, timing=timing)
+    del step, logits
     gc.collect()
     torch.cuda.empty_cache()
 
-    # return context_tokens, context_time, total_tokens, generation_time_list
+
+def StreamGenerator(model, tokenizer, input, start_pos, gen_params, device="cuda:0", stream_interval=2,
+                    echo=False, stop_token_ids=[], chunk_prefilling=False, quant_llm=False):
+    encoded = tokenizer(input)
+    ids = encoded.input_ids[1:] if start_pos and chunk_prefilling else encoded["input_ids"]
+    family = type(model).__name__.lower()
+    native = any(name in family for name in ("llama", "falcon", "mpt", "qwen", "internvl"))
+    cache = None
+    def step(tokens, index):
+        nonlocal start_pos, cache
+        if native:
+            opts = dict(start_pos=start_pos, chunk_prefilling=chunk_prefilling)
+            if not quant_llm and any(s in family for s in ("llama", "qwen", "internvl")):
+                opts["quant"] = False
+            logits = model(tokens, **opts)
+            start_pos += tokens.size(1)
+        else:
+            out = model(input_ids=tokens, use_cache=True, past_key_values=cache) if index else model(tokens)
+            logits, cache = out.logits, out.past_key_values
+        return logits, tokens.size(1)
+    yield from stream(ids, tokenizer, gen_params, device, stream_interval, echo, stop_token_ids, step, globals())
+
+
+def media_stream(model, params, prompt, media, media_cfg, position, device, interval, echo, stop,
+                chunked, quant, stats):
+    ids = model.tokenizer(prompt)["input_ids"]
+    def step(tokens, index):
+        nonlocal position
+        logits, used = model.stream_gen(input_ids=tokens, media=None if index else media,
+                                        media_cfg=None if index else media_cfg, start_pos=position,
+                                        chunk_prefilling=chunked, quant_llm=quant)
+        position += used
+        return logits, used
+    yield from stream(ids, model.tokenizer, params, device, interval, echo, stop, step, stats, media=True)

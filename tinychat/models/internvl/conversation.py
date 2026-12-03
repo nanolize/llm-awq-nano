@@ -1,391 +1,144 @@
-"""
-Conversation prompt templates.
+from dataclasses import dataclass, replace
+from enum import IntEnum
 
-We kindly request that you import fastchat instead of copying this file if you wish to use it.
-If you have changes in mind, please contribute back so the community can benefit collectively and continue to maintain these valuable templates.
-
-Modified from https://github.com/lm-sys/FastChat/blob/main/fastchat/conversation.py
-"""
-
-import dataclasses
-from enum import IntEnum, auto
-from typing import Dict, List, Tuple, Union
+SeparatorStyle = IntEnum("SeparatorStyle", """
+    ADD_COLON_SINGLE ADD_COLON_TWO ADD_COLON_SPACE_SINGLE NO_COLON_SINGLE NO_COLON_TWO
+    ADD_NEW_LINE_SINGLE LLAMA2 CHATGLM CHATML CHATINTERN DOLLY RWKV PHOENIX ROBIN
+    FALCON_CHAT CHATGLM3 INTERNVL_ZH MPT
+""")
 
 
-class SeparatorStyle(IntEnum):
-    """Separator styles."""
-
-    ADD_COLON_SINGLE = auto()
-    ADD_COLON_TWO = auto()
-    ADD_COLON_SPACE_SINGLE = auto()
-    NO_COLON_SINGLE = auto()
-    NO_COLON_TWO = auto()
-    ADD_NEW_LINE_SINGLE = auto()
-    LLAMA2 = auto()
-    CHATGLM = auto()
-    CHATML = auto()
-    CHATINTERN = auto()
-    DOLLY = auto()
-    RWKV = auto()
-    PHOENIX = auto()
-    ROBIN = auto()
-    FALCON_CHAT = auto()
-    CHATGLM3 = auto()
-    INTERNVL_ZH = auto()
-    MPT = auto()
-
-
-@dataclasses.dataclass
+@dataclass
 class Conversation:
-    """A class that manages prompt templates and keeps all conversation history."""
-
-    # The name of this template
     name: str
-    # The template of the system prompt
-    system_template: str = '{system_message}'
-    # The system message
-    system_message: str = ''
-    # The names of two roles
-    roles: Tuple[str] = ('USER', 'ASSISTANT')
-    # All messages. Each item is (role, message).
-    messages: List[List[str]] = ()
-    # The number of few shot examples
+    system_template: str = "{system_message}"
+    system_message: str = ""
+    roles: tuple = ("USER", "ASSISTANT")
+    messages: list = ()
     offset: int = 0
-    # The separator style and configurations
     sep_style: SeparatorStyle = SeparatorStyle.ADD_COLON_SINGLE
-    sep: str = '\n'
+    sep: str = "\n"
     sep2: str = None
-    # Stop criteria (the default one is EOS token)
-    stop_str: Union[str, List[str]] = None
-    # Stops generation if meeting any token in this list
-    stop_token_ids: List[int] = None
+    stop_str: object = None
+    stop_token_ids: list = None
 
-    def get_prompt(self) -> str:
-        """Get the prompt for generation."""
-        system_prompt = self.system_template.format(system_message=self.system_message)
-        if self.sep_style == SeparatorStyle.ADD_COLON_SINGLE:
-            ret = system_prompt + self.sep
-            for role, message in self.messages:
-                if message:
-                    ret += role + ': ' + message + self.sep
-                else:
-                    ret += role + ':'
-            return ret
-        elif self.sep_style == SeparatorStyle.ADD_COLON_TWO:
-            seps = [self.sep, self.sep2]
-            ret = system_prompt + seps[0]
-            for i, (role, message) in enumerate(self.messages):
-                if message:
-                    ret += role + ': ' + message + seps[i % 2]
-                else:
-                    ret += role + ':'
-            return ret
-        elif self.sep_style == SeparatorStyle.ADD_COLON_SPACE_SINGLE:
-            ret = system_prompt + self.sep
-            for role, message in self.messages:
-                if message:
-                    ret += role + ': ' + message + self.sep
-                else:
-                    ret += role + ': '  # must be end with a space
-            return ret
-        elif self.sep_style == SeparatorStyle.ADD_NEW_LINE_SINGLE:
-            ret = '' if system_prompt == '' else system_prompt + self.sep
-            for role, message in self.messages:
-                if message:
-                    ret += role + '\n' + message + self.sep
-                else:
-                    ret += role + '\n'
-            return ret
-        elif self.sep_style == SeparatorStyle.NO_COLON_SINGLE:
-            ret = system_prompt
-            for role, message in self.messages:
-                if message:
-                    ret += role + message + self.sep
-                else:
-                    ret += role
-            return ret
-        elif self.sep_style == SeparatorStyle.NO_COLON_TWO:
-            seps = [self.sep, self.sep2]
-            ret = system_prompt
-            for i, (role, message) in enumerate(self.messages):
-                if message:
-                    ret += role + message + seps[i % 2]
-                else:
-                    ret += role
-            return ret
-        elif self.sep_style == SeparatorStyle.RWKV:
-            ret = system_prompt
-            for i, (role, message) in enumerate(self.messages):
-                if message:
-                    ret += (
-                        role
-                        + ': '
-                        + message.replace('\r\n', '\n').replace('\n\n', '\n')
-                    )
-                    ret += '\n\n'
-                else:
-                    ret += role + ':'
-            return ret
-        elif self.sep_style == SeparatorStyle.LLAMA2:
-            seps = [self.sep, self.sep2]
-            if self.system_message:
-                ret = system_prompt
-            else:
-                ret = '[INST] '
-            for i, (role, message) in enumerate(self.messages):
+    def get_prompt(self):
+        s = self.sep_style
+        styles = SeparatorStyle
+        system = self.system_template.format(system_message=self.system_message)
+        if s in (styles.ADD_COLON_SINGLE, styles.ADD_COLON_TWO, styles.ADD_COLON_SPACE_SINGLE,
+                 styles.ROBIN, styles.MPT):
+            system += self.sep
+        elif s in (styles.ADD_NEW_LINE_SINGLE, styles.CHATGLM, styles.CHATML) and system:
+            system += self.sep + ("\n" if s == styles.CHATML else "")
+        elif s == styles.FALCON_CHAT:
+            system = system + self.sep if self.system_message else ""
+        elif s == styles.CHATGLM3 and not self.system_message:
+            system = ""
+        elif s == styles.INTERNVL_ZH:
+            system = self.system_message + self.sep
+        elif s == styles.LLAMA2 and not self.system_message:
+            system = "[INST] "
+        if s not in tuple(styles):
+            raise ValueError(f"Invalid style: {s}")
+        parts = [system]
+        for i, (role, msg) in enumerate(self.messages):
+            sep = self.sep
+            if i % 2 and s in (styles.ADD_COLON_TWO, styles.NO_COLON_TWO, styles.LLAMA2,
+                               styles.CHATINTERN, styles.DOLLY, styles.INTERNVL_ZH):
+                sep = self.sep2
+            tag = role + ":"
+            between = " "
+            if s == styles.LLAMA2:
                 tag = self.roles[i % 2]
-                if message:
-                    if i == 0:
-                        ret += message + ' '
-                    else:
-                        ret += tag + ' ' + message + seps[i % 2]
-                else:
-                    ret += tag
-            return ret
-        elif self.sep_style == SeparatorStyle.CHATGLM:
-            # source: https://huggingface.co/THUDM/chatglm-6b/blob/1d240ba371910e9282298d4592532d7f0f3e9f3e/modeling_chatglm.py#L1302-L1308
-            # source2: https://huggingface.co/THUDM/chatglm2-6b/blob/e186c891cf64310ac66ef10a87e6635fa6c2a579/modeling_chatglm.py#L926
-            round_add_n = 1 if self.name == 'chatglm2' else 0
-            if system_prompt:
-                ret = system_prompt + self.sep
-            else:
-                ret = ''
-
-            for i, (role, message) in enumerate(self.messages):
+                if i == 0 and msg:
+                    parts.append(msg + " ")
+                    continue
+            elif s in (styles.NO_COLON_SINGLE, styles.NO_COLON_TWO, styles.MPT):
+                tag, between = role, ""
+                if s == styles.MPT and type(msg) is tuple:
+                    msg = msg[0]
+            elif s in (styles.CHATML, styles.ADD_NEW_LINE_SINGLE):
+                tag, between = role + "\n", ""
+                if s == styles.CHATML:
+                    sep += "\n"
+            elif s == styles.CHATGLM:
                 if i % 2 == 0:
-                    ret += f'[Round {i//2 + round_add_n}]{self.sep}'
+                    parts.append(f"[Round {i // 2 + int(self.name == 'chatglm2')}]{self.sep}")
+                tag, between = role + "：", ""
+            elif s == styles.CHATGLM3:
+                tag, between, sep = role, "\n ", ""
+            elif s == styles.CHATINTERN:
+                between = ""
+                if msg:
+                    sep += "\n"
+            elif s in (styles.ROBIN, styles.DOLLY):
+                tag, between = role + ":\n", ""
+                if s == styles.DOLLY and i % 2 and msg:
+                    sep += "\n\n"
+            elif s == styles.PHOENIX:
+                tag, between, sep = role + ": <s>", "", "</s>"
+            elif s == styles.ADD_COLON_SPACE_SINGLE:
+                tag, between = role + ": ", ""
+            elif s == styles.RWKV and msg:
+                msg = msg.replace("\r\n", "\n").replace("\n\n", "\n")
+                sep = "\n\n"
+            parts.append(tag)
+            if msg:
+                parts.extend((between, msg, sep))
+        return "".join(parts)
 
-                if message:
-                    ret += f'{role}：{message}{self.sep}'
-                else:
-                    ret += f'{role}：'
-            return ret
-        elif self.sep_style == SeparatorStyle.CHATML:
-            ret = '' if system_prompt == '' else system_prompt + self.sep + '\n'
-            for role, message in self.messages:
-                if message:
-                    ret += role + '\n' + message + self.sep + '\n'
-                else:
-                    ret += role + '\n'
-            return ret
-        elif self.sep_style == SeparatorStyle.CHATGLM3:
-            ret = ''
-            if self.system_message:
-                ret += system_prompt
-            for role, message in self.messages:
-                if message:
-                    ret += role + '\n' + ' ' + message
-                else:
-                    ret += role
-            return ret
-        elif self.sep_style == SeparatorStyle.CHATINTERN:
-            # source: https://huggingface.co/internlm/internlm-chat-7b-8k/blob/bd546fa984b4b0b86958f56bf37f94aa75ab8831/modeling_internlm.py#L771
-            seps = [self.sep, self.sep2]
-            ret = system_prompt
-            for i, (role, message) in enumerate(self.messages):
-                # if i % 2 == 0:
-                #     ret += "<s>"
-                if message:
-                    ret += role + ':' + message + seps[i % 2] + '\n'
-                else:
-                    ret += role + ':'
-            return ret
-        elif self.sep_style == SeparatorStyle.DOLLY:
-            seps = [self.sep, self.sep2]
-            ret = system_prompt
-            for i, (role, message) in enumerate(self.messages):
-                if message:
-                    ret += role + ':\n' + message + seps[i % 2]
-                    if i % 2 == 1:
-                        ret += '\n\n'
-                else:
-                    ret += role + ':\n'
-            return ret
-        elif self.sep_style == SeparatorStyle.PHOENIX:
-            ret = system_prompt
-            for role, message in self.messages:
-                if message:
-                    ret += role + ': ' + '<s>' + message + '</s>'
-                else:
-                    ret += role + ': ' + '<s>'
-            return ret
-        elif self.sep_style == SeparatorStyle.ROBIN:
-            ret = system_prompt + self.sep
-            for role, message in self.messages:
-                if message:
-                    ret += role + ':\n' + message + self.sep
-                else:
-                    ret += role + ':\n'
-            return ret
-        elif self.sep_style == SeparatorStyle.FALCON_CHAT:
-            ret = ''
-            if self.system_message:
-                ret += system_prompt + self.sep
-            for role, message in self.messages:
-                if message:
-                    ret += role + ': ' + message + self.sep
-                else:
-                    ret += role + ':'
-
-            return ret
-        elif self.sep_style == SeparatorStyle.INTERNVL_ZH:
-            seps = [self.sep, self.sep2]
-            ret = self.system_message + seps[0]
-            for i, (role, message) in enumerate(self.messages):
-                if message:
-                    ret += role + ': ' + message + seps[i % 2]
-                else:
-                    ret += role + ':'
-            return ret
-        elif self.sep_style == SeparatorStyle.MPT:
-            ret = system_prompt + self.sep
-            for role, message in self.messages:
-                if message:
-                    if type(message) is tuple:
-                        message, _, _ = message
-                    ret += role + message + self.sep
-                else:
-                    ret += role
-            return ret
-        else:
-            raise ValueError(f'Invalid style: {self.sep_style}')
-
-    def set_system_message(self, system_message: str):
-        """Set the system message."""
+    def set_system_message(self, system_message):
         self.system_message = system_message
 
-    def append_message(self, role: str, message: str):
-        """Append a new message."""
+    def append_message(self, role, message):
         self.messages.append([role, message])
 
-    def update_last_message(self, message: str):
-        """Update the last output.
-
-        The last message is typically set to be None when constructing the prompt,
-        so we need to update it in-place after getting the response from a model.
-        """
-        self.messages[-1][1] = message
+    def update_last_message(self, message):
+        self.messages[-1][-1] = message
 
     def to_gradio_chatbot(self):
-        """Convert the conversation to gradio chatbot format."""
-        ret = []
-        for i, (role, msg) in enumerate(self.messages[self.offset :]):
-            if i % 2 == 0:
-                ret.append([msg, None])
-            else:
-                ret[-1][-1] = msg
-        return ret
+        tail = [v for _, v in self.messages[self.offset:]]
+        return [[tail[i], tail[i+1] if i+1 < len(tail) else None] for i in range(0, len(tail), 2)]
 
     def to_openai_api_messages(self):
-        """Convert the conversation to OpenAI chat completion format."""
-        ret = [{'role': 'system', 'content': self.system_message}]
-
-        for i, (_, msg) in enumerate(self.messages[self.offset :]):
-            if i % 2 == 0:
-                ret.append({'role': 'user', 'content': msg})
-            else:
-                if msg is not None:
-                    ret.append({'role': 'assistant', 'content': msg})
-        return ret
+        rows = [dict(role="system", content=self.system_message)]
+        for i, (_, msg) in enumerate(self.messages[self.offset:]):
+            if i % 2 == 0 or msg is not None:
+                rows.append(dict(role=("user", "assistant")[i % 2], content=msg))
+        return rows
 
     def copy(self):
-        return Conversation(
-            name=self.name,
-            system_template=self.system_template,
-            system_message=self.system_message,
-            roles=self.roles,
-            messages=[[x, y] for x, y in self.messages],
-            offset=self.offset,
-            sep_style=self.sep_style,
-            sep=self.sep,
-            sep2=self.sep2,
-            stop_str=self.stop_str,
-            stop_token_ids=self.stop_token_ids,
-        )
+        return replace(self, messages=[list(row) for row in self.messages])
 
     def dict(self):
-        return {
-            'template_name': self.name,
-            'system_message': self.system_message,
-            'roles': self.roles,
-            'messages': self.messages,
-            'offset': self.offset,
-        }
+        return dict(template_name=self.name, system_message=self.system_message,
+                    roles=self.roles, messages=self.messages, offset=self.offset)
 
 
-# A global registry for all conversation templates
-conv_templates: Dict[str, Conversation] = {}
+conv_templates = {}
 
 
-def register_conv_template(template: Conversation, override: bool = False):
-    """Register a new conversation template."""
-    if not override:
-        assert (
-            template.name not in conv_templates
-        ), f'{template.name} has been registered.'
-
+def register_conv_template(template, override=False):
+    assert override or template.name not in conv_templates, f"{template.name} has been registered."
     conv_templates[template.name] = template
 
 
 def get_conv_template(name: str) -> Conversation:
-    """Get a conversation template."""
-    return conv_templates[name].copy()
+    template = conv_templates[name]
+    return template.copy()
 
 
-# Both Hermes-2 and internlm2-chat are chatml-format conversation templates. The difference
-# is that during training, the preprocessing function for the Hermes-2 template doesn't add
-# <s> at the beginning of the tokenized sequence, while the internlm2-chat template does.
-# Therefore, they are completely equivalent during inference.
-register_conv_template(
-    Conversation(
-        name='Hermes-2',
-        system_template='<|im_start|>system\n{system_message}',
-        # note: The new system prompt was not used here to avoid changes in benchmark performance.
-        # system_message='我是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华大学及多家合作单位联合开发的多模态大语言模型。',
-        system_message='你是由上海人工智能实验室联合商汤科技开发的书生多模态大模型，英文名叫InternVL, 是一个有用无害的人工智能助手。',
-        roles=('<|im_start|>user\n', '<|im_start|>assistant\n'),
-        sep_style=SeparatorStyle.MPT,
-        sep='<|im_end|>',
-        stop_str='<|endoftext|>',
-    )
-)
+for name in ("Hermes-2", "internlm2-chat", "phi3-chat", "internvl2_5"):
+    phi = name == "phi3-chat"
+    def tag(role):
+        return (f"<|{role}|>" if phi else f"<|im_start|>{role}") + "\n"
 
-
-register_conv_template(
-    Conversation(
-        name='internlm2-chat',
-        system_template='<|im_start|>system\n{system_message}',
-        # note: The new system prompt was not used here to avoid changes in benchmark performance.
-        # system_message='我是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华大学及多家合作单位联合开发的多模态大语言模型。',
-        system_message='你是由上海人工智能实验室联合商汤科技开发的书生多模态大模型，英文名叫InternVL, 是一个有用无害的人工智能助手。',
-        roles=('<|im_start|>user\n', '<|im_start|>assistant\n'),
-        sep_style=SeparatorStyle.MPT,
-        sep='<|im_end|>',
-    )
-)
-
-
-register_conv_template(
-    Conversation(
-        name='phi3-chat',
-        system_template='<|system|>\n{system_message}',
-        # note: The new system prompt was not used here to avoid changes in benchmark performance.
-        # system_message='我是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华大学及多家合作单位联合开发的多模态大语言模型。',
-        system_message='你是由上海人工智能实验室联合商汤科技开发的书生多模态大模型，英文名叫InternVL, 是一个有用无害的人工智能助手。',
-        roles=('<|user|>\n', '<|assistant|>\n'),
-        sep_style=SeparatorStyle.MPT,
-        sep='<|end|>',
-    )
-)
-
-
-register_conv_template(
-    Conversation(
-        name='internvl2_5',
-        system_template='<|im_start|>system\n{system_message}',
-        system_message='你是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华大学及多家合作单位联合开发的多模态大语言模型。',
-        roles=('<|im_start|>user\n', '<|im_start|>assistant\n'),
-        sep_style=SeparatorStyle.MPT,
-        sep='<|im_end|>\n',
-    )
-)
+    register_conv_template(Conversation(
+        name, tag("system") + "{system_message}",
+        "你是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华大学及多家合作单位联合开发的多模态大语言模型。"
+        if name == "internvl2_5" else "你是由上海人工智能实验室联合商汤科技开发的书生多模态大模型，英文名叫InternVL, 是一个有用无害的人工智能助手。",
+        (tag("user"), tag("assistant")), sep_style=SeparatorStyle.MPT,
+        sep="<|end|>" if phi else "<|im_end|>" + ("\n" if name == "internvl2_5" else ""),
+        stop_str="<|endoftext|>" if name == "Hermes-2" else None,
+    ))

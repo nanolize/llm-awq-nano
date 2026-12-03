@@ -1,276 +1,114 @@
-# Adapted from qserve (https://github.com/mit-han-lab/qserve/tree/main) and modified by Yuming Lou
-
-
-from typing import Optional, Union
-from torch.nn import Parameter
-import awq_inference_engine
 import torch
-import gc
-from awq.utils.module import set_op_by_name
+from torch import nn
+import awq_inference_engine as engine
 from tqdm import tqdm
 
+from awq.utils.module import set_op_by_name
 
-class W8A8OF16LinearStaticScale(torch.nn.Module):
-    def __init__(
-        self,
-        in_features: int,
-        out_features: int,
-        bias: bool = True,
-        scale: Union[torch.tensor, float] = 1.0,
-        params_dtype: Optional[torch.dtype] = None,
-    ):
+
+def _step(values, maximum):
+    return values.abs().amax(-1, keepdim=True).clamp_min_(1e-5).div_(maximum)
+
+
+class W8A8OF16LinearStaticScale(nn.Module):
+    def __init__(self, in_features, out_features, bias=True, scale=1.0, params_dtype=None):
         super().__init__()
-
-        # Keep input parameters
-        self.in_features = in_features
-        self.out_features = out_features
-        # size [1] or size [oc]
-        self.register_buffer(
-            "dequant_scale", torch.ones(out_features, dtype=torch.half)
-        )
-        # Parameters.
-        # NOTE: torch.nn.functional.linear performs XA^T + b and as a result
-        # we allocate the transpose.
+        self.out_features, self.in_features = out_features, in_features
+        self.register_buffer("dequant_scale", torch.ones(out_features, dtype=torch.float16))
         self.create_weights()
-
         if bias:
-            self.bias = torch.empty(
-                self.out_features,
-                device=torch.cuda.current_device(),
-                dtype=torch.float16,
-            )
+            self.bias = torch.empty(out_features, dtype=torch.half, device=torch.cuda.current_device())
         else:
             self.register_parameter("bias", None)
 
-    def create_weights(self) -> None:
-        self.register_buffer(
-            "weight",
-            torch.empty(
-                self.out_features,
-                self.in_features,
-                dtype=torch.int8,
-                requires_grad=False,
-            ),
-        )
+    def create_weights(self):
+        buffer = torch.empty((self.out_features, self.in_features), dtype=torch.int8)
+        self.register_buffer("weight", buffer)
 
-    def apply_weights(
-        self,
-        x: torch.Tensor,
-        bias: Optional[torch.Tensor],
-    ) -> torch.Tensor:
+    def apply_weights(self, x, bias):
         raise NotImplementedError
 
     def forward(self, input_):
-        # Matrix multiply.
-        output = self.apply_weights(input_, self.bias)
-        output_bias = self.bias
-        return output, output_bias
+        return (self.apply_weights(input_, self.bias), self.bias)
 
 
 class W8A8OF16LinearDynamicInputScale(W8A8OF16LinearStaticScale):
-    def __init__(
-        self,
-        in_features: int,
-        out_features: int,
-        bias: bool = True,
-        scale: Union[torch.tensor, float] = 1.0,
-        params_dtype: Optional[torch.dtype] = None,
-    ):            
-        super().__init__(
-            in_features=in_features,
-            out_features=out_features,
-            bias=bias,
-            scale=scale,
-            params_dtype=params_dtype,
-        )
-        if bias:
-            self.apply_weights = self.apply_weights_bias
-        else:
-            self.apply_weights = self.apply_weights_no_bias
-    
-    #W bias. Fused bias and W8A8 GEMM
-    def apply_weights_bias(
-        self,
-        # [batch, tokens, channels]
-        x: torch.Tensor,
-        # [batch * tokens]
-        input_scale: torch.Tensor,
-        output_buffer: torch.Tensor,
-        bias: torch.Tensor = None,
-    ):
-        x_shape = x.shape
-        if len(x.shape) > 2:
-            assert 0, "Not implemented"
-            x = x.view(-1, x_shape[-1])
-        # If use awq_inference_engine.w8a8_gemm_fuse_bias_forward_cuda
-        awq_inference_engine.w8a8_gemm_fuse_bias_forward_cuda(
-        x, self.weight, self.dequant_scale, input_scale, output_buffer, bias
-        )                    
-        if len(x.shape) > 2:
-            assert 0, "Not implemented 2"
-            output_buffer = output_buffer.view(*x_shape[:-1], -1)
-    
-    #W/H bias. W8A8 GEMM
-    def apply_weights_no_bias(
-            self,
-            # [batch, tokens, channels]
-            x: torch.Tensor,
-            # [batch * tokens]
-            input_scale: torch.Tensor,
-            output_buffer: torch.Tensor,
-            bias: torch.Tensor = None,
-        ):
-            x_shape = x.shape
-            if len(x.shape) > 2:
-                assert 0, "Not implemented"
-                x = x.view(-1, x_shape[-1])
-            # If use awq_inference_engine.w8a8_gemm_forward_cuda
-            awq_inference_engine.w8a8_gemm_forward_cuda(
-                x, self.weight, self.dequant_scale, input_scale, output_buffer
-            )
-            if len(x.shape) > 2:
-                assert 0, "Not implemented 2"
-                output_buffer = output_buffer.view(*x_shape[:-1], -1)
+    def __init__(self, in_features, out_features, bias=True, scale=1.0, params_dtype=None):
+        super().__init__(in_features, out_features, bias, scale, params_dtype)
+        self.apply_weights = self.apply_weights_bias if bias else self.apply_weights_no_bias
+
+    def apply_weights_bias(self, x, input_scale, output_buffer, bias=None):
+        assert x.ndim <= 2, "Not implemented"
+        engine.w8a8_gemm_fuse_bias_forward_cuda(
+            x, self.weight, self.dequant_scale, input_scale, output_buffer, bias)
+
+    def apply_weights_no_bias(self, x, input_scale, output_buffer, bias=None):
+        assert x.ndim <= 2, "Not implemented"
+        engine.w8a8_gemm_forward_cuda(x, self.weight, self.dequant_scale, input_scale, output_buffer)
 
     def forward(self, input_, input_scale, output_buffer):
-        # Matrix multiply.
         self.apply_weights(input_, input_scale, output_buffer, self.bias)
 
     @classmethod
-    def from_linear(
-        cls,
-        linear,
-        init_only=False,
-        s1_scale=None,
-        fc1=False,
-    ):
-        q_linear = cls(
-            linear.in_features,
-            linear.out_features,
-            linear.bias is not None,
-        )
-        if init_only:  # just prepare for loading sd
-            return q_linear
-        if s1_scale is None:
-            s1_scale, _ = torch.max(abs(linear.weight.data), dim=-1, keepdim=True)
-            s1_scale = s1_scale.clamp_(min=1e-5).div_(127)
-
-        if linear.bias is not None:
-            q_linear.bias = linear.bias.clone().half().contiguous().cuda()
-        ## Quantize the weights
-        # ---- Quantize the weights to int8 ---- #
-        linear_weight = linear.weight.data  # OC, IC
-        linear_weight = linear_weight.div_(s1_scale.to(linear_weight.device))
-        linear_weight = linear_weight.round_().to(torch.int8)
-            
-        q_linear.weight.data[:, :] = linear_weight.half().contiguous().cuda()
-
-        # ---- Pack the scales ---- #
-        q_linear.dequant_scale.data[:] = (
-            s1_scale.reshape(-1).half().contiguous().cuda()
-        )
-        return q_linear.cuda()
+    def _convert(cls, layers, init_only, step):
+        first = layers[0]
+        rows = sum(layer.out_features for layer in layers)
+        result = cls(first.in_features, rows, bias=first.bias is not None)
+        if init_only:
+            return result
+        fused = len(layers) > 1
+        values = torch.cat([p.weight.detach() for p in layers]) if fused else first.weight.detach()
+        if step is None:
+            step = _step(values, 127)
+        if first.bias is not None:
+            bias = torch.cat([p.bias for p in layers]) if fused else first.bias
+            result.bias = bias.clone().to(torch.half).contiguous().cuda()
+        values.div_(step.to(values.device)).round_()
+        result.weight.copy_(values.to(torch.int8).contiguous().cuda())
+        scales = step.reshape(rows if fused else -1)
+        result.dequant_scale.copy_(scales.half().contiguous().cuda())
+        return result.cuda()
 
     @classmethod
-    def from_qkv(
-        cls,
-        q,
-        k,
-        v,
-        init_only=False,
-        s1_scale=None,
-    ):
-        q_linear = cls(
-            q.in_features,
-            q.out_features + k.out_features + v.out_features,
-            q.bias is not None,
-        )
-        if init_only:  # just prepare for loading sd
-            return q_linear
-        weight = torch.cat([q.weight.data, k.weight.data, v.weight.data], dim=0)
+    def from_linear(cls, linear, init_only=False, s1_scale=None, fc1=False):
+        return cls._convert((linear,), init_only, s1_scale)
 
-        if s1_scale is None:
-            s1_scale, _ = torch.max(abs(weight), dim=-1, keepdim=True)
-            s1_scale = s1_scale.clamp_(min=1e-5).div_(127)
-
-        if q.bias is not None:
-            bias = torch.cat([q.bias, k.bias, v.bias], dim=0)
-            q_linear.bias = bias.clone().half().contiguous().cuda()
-        # ---- Quantize the weights to int8 ---- #
-        weight = weight.div_(s1_scale.to(weight.device))
-        weight = weight.round_().to(torch.int8)
-
-        q_linear.weight.data[:, :] = weight.contiguous().cuda()
-
-        # ---- Pack the scales ---- #
-        q_linear.dequant_scale.data[:] = (
-            s1_scale.reshape(q.out_features + k.out_features + v.out_features)
-            .half()
-            .contiguous().cuda()
-        )
-        return q_linear.cuda()
+    @classmethod
+    def from_qkv(cls, q, k, v, init_only=False, s1_scale=None):
+        return cls._convert((q, k, v), init_only, s1_scale)
 
 
-class FakeW8A8Linear(torch.nn.Module):
-    def __init__(
-        self, in_features: int, out_features: int, bias: bool = True, wbit: int = 8
-    ):
+class FakeW8A8Linear(nn.Module):
+    def __init__(self, in_features, out_features, bias=True, wbit=8):
         super().__init__()
-        self.weight = torch.nn.Parameter(
-            torch.empty(out_features, in_features, dtype=torch.half)
-        )
-        if bias:
-            self.bias = torch.nn.Parameter(
-                torch.empty(1, out_features, dtype=torch.half)
-            )
-        else:
-            self.bias = None
-        self.wbit = wbit
-        self.maxv = 2 ** (wbit - 1) - 1
+        def parameter(*shape):
+            return nn.Parameter(torch.empty(shape, dtype=torch.float16))
+        self.weight = parameter(out_features, in_features)
+        self.bias = parameter(1, out_features) if bias else None
+        self.wbit, self.maxv = wbit, (1 << (wbit - 1)) - 1
 
     def forward(self, input):
-        t_shape = input.shape
-        input.view(-1, t_shape[-1])
-        scales = input.abs().max(dim=-1, keepdim=True)[0]
-        scales.clamp_(min=1e-5).div_(self.maxv)
-        input.div_(scales).round_().mul_(scales)
-        output = torch.functional.F.linear(input, self.weight, self.bias)
-        return output
+        input.view(-1, input.size(-1))
+        step = _step(input, self.maxv)
+        values = input.div_(step).round_().mul_(step)
+        return nn.functional.linear(values, self.weight, self.bias)
 
     @classmethod
-    def from_linear(cls, linear: torch.nn.Linear, wbit=8):
-        fake_linear = cls(
-            linear.in_features, linear.out_features, linear.bias is not None, wbit
-        )
-        maxv = 2 ** (wbit - 1) - 1
-        scale = (
-            torch.max(abs(linear.weight.data.detach()), -1, keepdim=True)[0]
-            .clamp_(min=1e-5)
-            .div_(maxv)
-        )
-        weight = linear.weight.data / scale
-        weight = weight.round_()
-        weight = weight * scale
-        fake_linear.weight.copy_(weight.contiguous())
-        if linear.bias is not None:
-            fake_linear.bias.copy_(
-                linear.bias.detach().half().reshape(1, linear.out_features).contiguous()
-            )
-        else:
-            linear.bias = None
-        del linear, scale, weight
+    def from_linear(cls, linear, wbit=8):
+        result = cls(linear.in_features, linear.out_features, linear.bias is not None, wbit)
+        values = linear.weight.detach()
+        step = _step(values, result.maxv)
+        result.weight.copy_((values / step).round() * step)
+        if result.bias is not None:
+            result.bias.copy_(linear.bias.detach().view_as(result.bias))
         torch.cuda.empty_cache()
-        return fake_linear
+        return result
 
 
 def fake_quant(model, wbit=8):
-    for name, m in tqdm(
-        model.named_modules(),
-        desc="Fake quantizing",
-        total=len(list(model.named_modules())),
-    ):
-        if isinstance(m, torch.nn.Linear):
-            FQlinear = FakeW8A8Linear.from_linear(m, wbit)
-            del m
+    total = sum(1 for _ in model.named_modules())
+    for path, layer in tqdm(model.named_modules(), total=total, desc="Fake quantizing"):
+        if isinstance(layer, nn.Linear):
+            replacement = FakeW8A8Linear.from_linear(layer, wbit)
             torch.cuda.empty_cache()
-            set_op_by_name(model, name, FQlinear)
+            set_op_by_name(model, path, replacement)

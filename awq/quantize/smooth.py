@@ -1,246 +1,128 @@
-# Adapted from SmoothQuant (https://github.com/mit-han-lab/smoothquant) and modified by Yuming Lou
+from collections import defaultdict
 
+import torch
+from torch import nn
+from tqdm import tqdm
 
-import torch.nn as nn
 try:
     import llava
     from llava.media import Image, Video
-    from llava.utils.media import extract_media
-    from llava.constants import DEFAULT_IMAGE_TOKEN
     from llava.mm_utils import process_image, process_images
+    from llava.constants import DEFAULT_IMAGE_TOKEN
+    from llava.utils.media import extract_media
 except ImportError:
     print("VILA is not installed. Multimodal features will not be available. To activate, please install VILA at https://github.com/NVlabs/VILA.")
 
-import torch
-from collections import defaultdict
-from functools import partial
-from tqdm import tqdm
-import numpy as np
-import functools
+
+def _observe(model, data, static):
+    model.eval()
+    stats = defaultdict(dict) if static else {}
+    def hook(name):
+        def record(layer, inputs, outputs):
+            values = inputs[0] if isinstance(inputs, tuple) else inputs
+            if static:
+                output = outputs[0] if isinstance(outputs, tuple) else outputs
+                for key, tensor in (("input", values), ("output", output)):
+                    peak = tensor.detach().abs().amax().item()
+                    stats[name][key] = max(stats[name].get(key, peak), peak)
+            else:
+                peak = values.detach().view(-1, values.size(-1)).abs().amax(0).float().cpu()
+                stats[name] = torch.maximum(stats[name], peak) if name in stats else peak
+        return record
+    handles = [m.register_forward_hook(hook(n)) for n, m in model.named_modules() if isinstance(m, nn.Linear)]
+    indices = tqdm(range(data.size(1 if static else 0)))
+    try:
+        for index in indices:
+            model(data[index:index + 1])
+            if static:
+                import numpy as np
+                mean = np.mean([item["input"] for item in stats.values()])
+                indices.set_description(f"Mean input scale: {mean:.2f}")
+    finally:
+        for handle in handles:
+            handle.remove()
+    return stats
 
 
 @torch.no_grad()
 def get_act_scales(model, data):
-    num_samples = data.shape[0]
-    model.eval()
-    act_scales = {}
-
-    def stat_tensor(name, tensor):
-        hidden_dim = tensor.shape[-1]
-        tensor = tensor.view(-1, hidden_dim).abs().detach()
-        comming_max = torch.max(tensor, dim=0)[0].float().cpu()
-        if name in act_scales:
-            act_scales[name] = torch.max(act_scales[name], comming_max)
-        else:
-            act_scales[name] = comming_max
-
-    def stat_input_hook(m, x, y, name):
-        if isinstance(x, tuple):
-            x = x[0]
-        stat_tensor(name, x)
-
-    hooks = []
-    for name, m in model.named_modules():
-        if isinstance(m, nn.Linear):
-            hooks.append(
-                m.register_forward_hook(functools.partial(stat_input_hook, name=name))
-            )
-
-    for i in tqdm(range(num_samples)):
-        input = data[i : i + 1]
-        model(input)
-
-    for h in hooks:
-        h.remove()
-
-    return act_scales
+    return _observe(model, data, False)
 
 
 @torch.no_grad()
-def get_static_decoder_layer_scales(
-    model,
-    data,
-):
-    num_samples = data.shape[1]
-    model.eval()
-    device = next(model.parameters()).device
-
-    act_dict = defaultdict(dict)
-
-    def stat_io_hook(m, x, y, name):
-        if isinstance(x, tuple):
-            x = x[0]
-        if name not in act_dict or "input" not in act_dict[name]:
-            act_dict[name]["input"] = x.detach().abs().max().item()
-        else:
-            act_dict[name]["input"] = max(
-                act_dict[name]["input"], x.detach().abs().max().item()
-            )
-        if isinstance(y, tuple):
-            y = y[0]
-        if name not in act_dict or "output" not in act_dict[name]:
-            act_dict[name]["output"] = y.detach().abs().max().item()
-        else:
-            act_dict[name]["output"] = max(
-                act_dict[name]["output"], y.detach().abs().max().item()
-            )
-
-    hooks = []
-    for name, m in model.named_modules():
-        if isinstance(m, torch.nn.Linear):
-            hooks.append(m.register_forward_hook(partial(stat_io_hook, name=name)))
-    pbar = tqdm(range(num_samples))
-    for i in pbar:
-        model(data[i : i + 1])
-        mean_scale = np.mean([v["input"] for v in act_dict.values()])
-        pbar.set_description(f"Mean input scale: {mean_scale:.2f}")
-    for hook in hooks:
-        hook.remove()
-    decoder_layer_scales = []
-    for idx in range(model.config.num_hidden_layers):
-        scale_dict = {}
-        scale_dict["attn_input_scale"] = (
-            act_dict[
-                f"vision_tower.vision_model.encoder.layers.{idx}.self_attn.q_proj"
-            ]["input"]
-            / 127
-        )
-        scale_dict["q_output_scale"] = (
-            act_dict[
-                f"vision_tower.vision_model.encoder.layers.{idx}.self_attn.q_proj"
-            ]["output"]
-            / 127
-        )
-        scale_dict["k_output_scale"] = (
-            act_dict[
-                f"vision_tower.vision_model.encoder.layers.{idx}.self_attn.k_proj"
-            ]["output"]
-            / 127
-        )
-        scale_dict["v_output_scale"] = (
-            act_dict[
-                f"vision_tower.vision_model.encoder.layers.{idx}.self_attn.v_proj"
-            ]["output"]
-            / 127
-        )
-        scale_dict["out_input_scale"] = (
-            act_dict[
-                f"vision_tower.vision_model.encoder.layers.{idx}.self_attn.out_proj"
-            ]["input"]
-            / 127
-        )
-        scale_dict["fc1_input_scale"] = (
-            act_dict[f"vision_tower.vision_model.encoder.layers.{idx}.mlp.fc1"]["input"]
-            / 127
-        )
-        scale_dict["fc2_input_scale"] = (
-            act_dict[f"vision_tower.vision_model.encoder.layers.{idx}.mlp.fc2"]["input"]
-            / 127
-        )
-        decoder_layer_scales.append(scale_dict)
-
-    return decoder_layer_scales, act_dict
+def get_static_decoder_layer_scales(model, data):
+    next(model.parameters())
+    stats = _observe(model, data, True)
+    scales = []
+    for i in range(model.config.num_hidden_layers):
+        layer = f"vision_tower.vision_model.encoder.layers.{i}."
+        def at(projection, field):
+            return stats[layer + projection][field] / 127
+        row = {f"{p}_output_scale": at(f"self_attn.{p}_proj", "output") for p in "qkv"}
+        row["attn_input_scale"] = at("self_attn.q_proj", "input")
+        row["out_input_scale"] = at("self_attn.out_proj", "input")
+        for p in ("fc1", "fc2"):
+            row[p + "_input_scale"] = at("mlp." + p, "input")
+        scales.append(row)
+    return scales, stats
 
 
 def get_smooth_scale(model_path, media):
-    # Load model
-    model = llava.load(model_path, devices=[0])
-    del model.llm
-    del model.mm_projector
+    network = llava.load(model_path, devices=[0])
+    del network.llm, network.mm_projector
     torch.cuda.empty_cache()
-    model = model.cuda().eval()
+    network = network.cuda().eval()
     prompt = []
-    if media is not None:
-        for m in media or []:
-            if any(m.endswith(ext) for ext in [".jpg", ".jpeg", ".png"]):
-                m = Image(m)
-            elif any(m.endswith(ext) for ext in [".mp4", ".mkv", ".webm"]):
-                m = Video(m)
-            else:
-                raise ValueError(f"Unsupported media type: {m}")
-            prompt.append(m)
-    conversation = [{"from": "human", "value": prompt}]
-    media = extract_media(conversation, model.config)
-    for name in media:
-        if name == "image":
-            if (
-                len(media["image"]) == 1
-                and model.config.image_aspect_ratio == "dynamic"
-            ):
-                model.config.image_processor = model.vision_tower.image_processor
-                images = process_image(
-                    media["image"][0], model.config, None, enable_dynamic_res=True
-                ).half()
-                conversation[0]["value"] = conversation[0]["value"].replace(
-                    DEFAULT_IMAGE_TOKEN, f"{DEFAULT_IMAGE_TOKEN}\n" * images.shape[0]
-                )
-            else:
-                images = process_images(
-                    media["image"], model.vision_tower.image_processor, model.config
-                ).half()
-            media[name] = [image for image in images]
-        elif name == "video":
-            media[name] = [
-                process_images(
-                    images, model.vision_tower.image_processor, model.config
-                ).half()
-                for images in media[name]
-            ]
+    for path in media or ():
+        if path.endswith((".jpg", ".jpeg", ".png")):
+            prompt.append(Image(path))
+        elif path.endswith((".mp4", ".mkv", ".webm")):
+            prompt.append(Video(path))
         else:
-            raise ValueError(f"Unsupported media type: {name}")
-    images = torch.cat(media["video"], dim=1)
-    model.vision_tower = model.vision_tower.eval()
-    decoder_layer_scales = get_act_scales(model.vision_tower, images)
-    return decoder_layer_scales
+            raise ValueError(f"Unsupported media type: {path}")
+    messages = [{"from": "human", "value": prompt}]
+    config = network.config
+    inputs = extract_media(messages, config)
+    for kind, items in inputs.items():
+        if kind == "image":
+            processor = network.vision_tower.image_processor
+            if len(items) == 1 and config.image_aspect_ratio == "dynamic":
+                config.image_processor = processor
+                images = process_image(items[0], config, None, enable_dynamic_res=True).half()
+                messages[0]["value"] = messages[0]["value"].replace(
+                    DEFAULT_IMAGE_TOKEN, (DEFAULT_IMAGE_TOKEN + "\n") * len(images))
+            else:
+                images = process_images(items, processor, config).half()
+            inputs[kind] = list(images)
+        elif kind == "video":
+            inputs[kind] = [process_images(clip, network.vision_tower.image_processor, config).half()
+                            for clip in items]
+        else:
+            raise ValueError(f"Unsupported media type: {kind}")
+    samples = torch.cat(inputs["video"], dim=1)
+    network.vision_tower.eval()
+    return get_act_scales(network.vision_tower, samples)
 
 
 @torch.no_grad()
 def smooth_ln_fcs(ln, fcs, act_scales, alpha=0.5):
-    if not isinstance(fcs, list):
-        fcs = [fcs]
+    projections = fcs if isinstance(fcs, list) else [fcs]
     assert isinstance(ln, nn.LayerNorm)
-    for fc in fcs:
-        assert isinstance(fc, nn.Linear)
-        assert ln.weight.numel() == fc.in_features == act_scales.numel()
-
-    device, dtype = fcs[0].weight.device, fcs[0].weight.dtype
-    act_scales = act_scales.to(device=device, dtype=dtype)
-    weight_scales = torch.cat(
-        [fc.weight.abs().max(dim=0, keepdim=True)[0] for fc in fcs], dim=0
-    )
-    weight_scales = weight_scales.max(dim=0)[0].clamp(min=1e-5)
-
-    scales = (
-        (act_scales.pow(alpha) / weight_scales.pow(1 - alpha))
-        .clamp(min=1e-5)
-        .to(device)
-        .to(dtype)
-    )
-
-    ln.weight.div_(scales)
-    ln.bias.div_(scales)
-
-    for fc in fcs:
-        fc.weight.mul_(scales.view(1, -1))
+    for layer in projections:
+        assert isinstance(layer, nn.Linear) and layer.in_features == ln.weight.numel() == act_scales.numel()
+    peaks = torch.stack([p.weight.abs().amax(0) for p in projections]).amax(0).clamp_min(1e-5)
+    factor = (act_scales.to(projections[0].weight).pow(alpha) / peaks.pow(1-alpha)).clamp_min(1e-5)
+    for parameter in (ln.weight, ln.bias):
+        parameter.div_(factor)
+    for layer in projections:
+        layer.weight.mul_(factor)
 
 
 @torch.no_grad()
 def smooth_lm(model, scales, alpha=0.5):
-    if "siglip" in str(model.__class__).lower():
-        num = 0
-        for name, module in model.named_modules():
-            if "siglipencoderlayer" in str(module.__class__).lower():
-                attn_ln = module.layer_norm1
-                qkv = [
-                    module.self_attn.q_proj,
-                    module.self_attn.k_proj,
-                    module.self_attn.v_proj,
-                ]
-                qkv_input_scales = scales[name + ".self_attn.q_proj"]
-                smooth_ln_fcs(attn_ln, qkv, qkv_input_scales, alpha)
-
-                ffn_ln = module.layer_norm2
-                fc1 = module.mlp.fc1
-                fc1_input_scales = scales[name + ".mlp.fc1"]
-                smooth_ln_fcs(ffn_ln, fc1, fc1_input_scales, alpha)
-                num += 1
+    if "siglip" in str(type(model)).lower():
+        for path, block in model.named_modules():
+            if "siglipencoderlayer" in str(type(block)).lower():
+                qkv = [getattr(block.self_attn, p + "_proj") for p in "qkv"]
+                smooth_ln_fcs(block.layer_norm1, qkv, scales[path + ".self_attn.q_proj"], alpha)
+                smooth_ln_fcs(block.layer_norm2, block.mlp.fc1, scales[path + ".mlp.fc1"], alpha)

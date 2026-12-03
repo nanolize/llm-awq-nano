@@ -1,113 +1,63 @@
-#    Modified from https://github.com/haotian-liu/LLaVA
-#    Copyright 2023 Haotian Liu
-#
-#    Licensed under the Apache License, Version 2.0 (the "License");
-#    you may not use this file except in compliance with the License.
-#    You may obtain a copy of the License at
-#
-#        http://www.apache.org/licenses/LICENSE-2.0
-#
-#    Unless required by applicable law or agreed to in writing, software
-#    distributed under the License is distributed on an "AS IS" BASIS,
-#    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-#    See the License for the specific language governing permissions and
-#    limitations under the License.
+# Copyright 2023 Haotian Liu
+# SPDX-License-Identifier: Apache-2.0
 
-import torch
-from PIL import Image
-from io import BytesIO
-import requests
-import os
 import base64
+from io import BytesIO
+import os
+import shlex
+import requests
+from PIL import Image
+import torch
 
 
 def load_image_from_base64(image):
-    return Image.open(BytesIO(base64.b64decode(image)))
+    data = base64.b64decode(image)
+    return Image.open(BytesIO(data))
 
 
 def load_image(image_file):
-    if image_file.startswith("http://") or image_file.startswith("https://"):
-        response = requests.get(image_file)
-        image = Image.open(BytesIO(response.content)).convert("RGB")
-    else:
-        image = Image.open(image_file).convert("RGB")
-    return image
+    source = BytesIO(requests.get(image_file).content) if image_file.startswith(("http://", "https://")) else image_file
+    return Image.open(source).convert("RGB")
 
 
 def load_images(image_files):
-    out = []
-    for image_file in image_files:
-        image = load_image(image_file)
-        out.append(image)
-    return out
+    return list(map(load_image, image_files))
 
 
 def vis_images(image_files):
+    args = ["termvisage", "--query-timeout", "1"]
     if len(image_files) == 1:
-        image = image_files[0]
-        os.system(f"termvisage --query-timeout 1 {image} -H left --height 12")
-
+        args.extend([image_files[0], "-H", "left", "--height", "12"])
     else:
-        # Concat images
-        system_inst = "convert "
-        inst_template1 = " \\( {image} -background none -resize x500 \\) "
-        inst_template2 = " \\( {image} -background none -resize x500 -splice 100x0 \\) "
-        count = 0
-        for image in image_files:
-            count += 1
-            if count == 1:
-                system_inst += inst_template1.format(image=image)
-            else:
-                system_inst += inst_template2.format(image=image)
-        system_inst += " +append .vis.jpg"
-        os.system(system_inst)
-
-        os.system(f"termvisage --query-timeout 1 .vis.jpg -H left")
+        montage = ["convert"]
+        for i, file in enumerate(image_files):
+            montage.extend(["(", file, "-background", "none", "-resize", "x500"])
+            if i:
+                montage.extend(["-splice", "100x0"])
+            montage.append(")")
+        os.system(shlex.join(montage + ["+append", ".vis.jpg"]))
+        args.extend([".vis.jpg", "-H", "left"])
+    os.system(shlex.join(args))
 
 
 def expand2square(pil_img, background_color):
-    """
-    Copy from Llava codebase for image preprocessing.
-    """
-    width, height = pil_img.size
-    if width == height:
+    w, h = pil_img.size
+    if w == h:
         return pil_img
-    elif width > height:
-        result = Image.new(pil_img.mode, (width, width), background_color)
-        result.paste(pil_img, (0, (width - height) // 2))
-        return result
-    else:
-        result = Image.new(pil_img.mode, (height, height), background_color)
-        result.paste(pil_img, ((height - width) // 2, 0))
-        return result
+    side = max(w, h)
+    canvas = Image.new(pil_img.mode, (side, side), background_color)
+    canvas.paste(pil_img, ((side-w)//2, (side-h)//2))
+    return canvas
 
 
 def process_images(images, image_processor, model_cfg):
-    """
-    Copy from Llava codebase for image preprocessing.
-    """
-    image_aspect_ratio = getattr(model_cfg, "image_aspect_ratio", None)
-    new_images = []
-    if image_aspect_ratio == "pad":
-        for image in images:
-            image = expand2square(
-                image, tuple(int(x * 255) for x in image_processor.image_mean)
-            )
-            image = image_processor.preprocess(image, return_tensors="pt")[
-                "pixel_values"
-            ][0]
-            if "intern" in image_processor.__class__.__name__.lower():
-                # special case
-                new_images.append(image.unsqueeze(0))
-            else:
-                new_images.append(image)
-    else:
-        ret = image_processor(images, return_tensors="pt")["pixel_values"]
-        if "intern" in image_processor.__class__.__name__.lower():
-            # special case
-            ret = [x.unsqueeze(0) for x in ret]
-        return ret
-    if all(x.shape == new_images[0].shape for x in new_images):
-        new_images = torch.stack(new_images, dim=0)
-
-    return new_images
+    intern = "intern" in type(image_processor).__name__.lower()
+    if getattr(model_cfg, "image_aspect_ratio", None) != "pad":
+        pixels = image_processor(images, return_tensors="pt")["pixel_values"]
+        return [row[None] for row in pixels] if intern else pixels
+    color = tuple(int(255 * channel) for channel in image_processor.image_mean)
+    batch = []
+    for image in images:
+        row = image_processor.preprocess(expand2square(image, color), return_tensors="pt")["pixel_values"][0]
+        batch.append(row[None] if intern else row)
+    return torch.stack(batch) if all(t.shape == batch[0].shape for t in batch) else batch
