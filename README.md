@@ -1,8 +1,8 @@
 > [!IMPORTANT]
-> **This repository is a [*nanolized*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`mit-han-lab/llm-awq`](https://github.com/mit-han-lab/llm-awq/tree/d6e797a42b9ef7778de8ee2352116e0f48a78d61)** (`d6e797a4`).
-> **−49.8% rewritten tokens** (`136,902 → 68,728`; **−50.1%** source-only; Python `16,857 → 6,890` lines, `−59.1%`) · **9 / 9 capabilities kept** (CUDA extension verbatim) · **35 / 35 frozen behavior checks pass** · **12 / 12 RTX 5090 performance criteria pass**
+> **This repository is a [*nanolized*](https://nvlabs.github.io/nanolize/) rewrite of [`mit-han-lab/llm-awq`](https://github.com/mit-han-lab/llm-awq/tree/d6e797a42b9ef7778de8ee2352116e0f48a78d61)** (`d6e797a4`).
+> **−50.1% source tokens** (**−49.8%** across rewritten source & config, `136,902 → 68,728`; Python `16,857 → 6,890` lines, `−59.1%`) · **9 / 9 capabilities kept** (CUDA extension verbatim) · **35 / 35 frozen behavior checks pass** · **12 / 12 RTX 5090 performance criteria pass**
 >
-> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, RTX 5090 & H100 verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nanolize.github.io/nanolize-project-page/results/llm-awq/)**.
+> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, RTX 5090 & H100 verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nvlabs.github.io/nanolize/results/llm-awq/)**.
 > The original upstream README is preserved below.
 
 ---

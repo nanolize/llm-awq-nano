@@ -4,16 +4,16 @@
 
 # llm-awq-nano
 
-[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/)
+[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/)
 [![Upstream](https://img.shields.io/badge/upstream-mit--han--lab%2Fllm--awq%40d6e797a4-050607?style=flat&labelColor=16181B)](https://github.com/mit-han-lab/llm-awq/tree/d6e797a42b9ef7778de8ee2352116e0f48a78d61)
-[![Rewritten Tokens](https://img.shields.io/badge/rewritten_tokens-%E2%88%9249.8%25-76B900?style=flat&labelColor=050607)](#2-size--scope-breakdown)
+[![Source Tokens](https://img.shields.io/badge/source_tokens-%E2%88%9250.1%25-76B900?style=flat&labelColor=050607)](#2-size--scope-breakdown)
 [![Behavior Checks](https://img.shields.io/badge/behavior_checks-35%2F35_pass-76B900?style=flat&labelColor=050607)](#3-verification--benchmarks)
 [![License](https://img.shields.io/badge/license-MIT-4C7614?style=flat&labelColor=050607)](LICENSE)
-[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/results/llm-awq/)
+[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/results/llm-awq/)
 
-A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`mit-han-lab/llm-awq`](https://github.com/mit-han-lab/llm-awq/tree/d6e797a42b9ef7778de8ee2352116e0f48a78d61) at commit `d6e797a4` — **49.8% fewer rewritten source & config tokens** (**−50.1%** source-only; Python lines cut **−59.1%** from `16,857 → 6,890`), keeping all **9 / 9 capabilities** (with all `41` CUDA extension files preserved verbatim), passing all **35 / 35 frozen behavior checks**, **2 / 2 GPU delivery checks**, **3 / 3 installation checks**, and all **12 / 12 RTX 5090 performance criteria**.
+A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`mit-han-lab/llm-awq`](https://github.com/mit-han-lab/llm-awq/tree/d6e797a42b9ef7778de8ee2352116e0f48a78d61) at commit `d6e797a4` — **50.1% fewer source tokens** (**−49.8%** across rewritten source & config; Python lines cut **−59.1%** from `16,857 → 6,890`), keeping all **9 / 9 capabilities** (with all `41` CUDA extension files preserved verbatim), passing all **35 / 35 frozen behavior checks**, **2 / 2 GPU delivery checks**, **3 / 3 installation checks**, and all **12 / 12 RTX 5090 performance criteria**.
 
-> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff HEAD~1 HEAD`.
+> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff b1e06aee 82e6f023` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
 ---
 
@@ -33,7 +33,7 @@ A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`m
 | **Installation Checks** | **3 / 3 passed** (standalone build, install, import) |
 | **Performance Criteria** | **12 / 12 passed** on RTX 5090 (within 20% tolerance across Llama-2-7B W4A16 & NVILA-Lite-2B image/video workloads) |
 | **Harness & Agent** | *nanolize* (`2026-12-02`) · GPT-6.2 Astra (`scope=all`, `pair=on`, `parallel=on`, `unattended=on`, `performance=on`, `carry=auto`, `untested=keep`) · `$67.15` · `3h 19min` |
-| **Interactive Demo** | [nanolize.github.io/nanolize-project-page/results/llm-awq/](https://nanolize.github.io/nanolize-project-page/results/llm-awq/) |
+| **Interactive Demo** | [nvlabs.github.io/nanolize/results/llm-awq/](https://nvlabs.github.io/nanolize/results/llm-awq/) |
 
 ---
 
@@ -152,15 +152,15 @@ python -m pytest tests/nanolize_contracts
 - **Shared helpers & deduplication**: Repeated boilerplate across the five TinyChat demo programs, vision inputs, attention modules, INT4 packing, and worker options was factored into clean shared modules (`awq/evaluation.py`, `awq/utils/int4.py`, `tinychat/chat_runtime.py`, `tinychat/models/attention.py`, `tinychat/models/vision_inputs.py`, `tinychat/serve/worker_options.py`), cutting Python source lines by **59.1%** (`16,857 → 6,890`).
 - **CUDA kernels untouched**: All `41` files in `awq/kernels/csrc/` remain byte-identical to upstream `d6e797a4`.
 - **Preserved documentation**: Upstream [`README.md`](README.md) is kept at the repository root with a top notice linking here, and [`LICENSE`](LICENSE) is preserved verbatim.
-- **Inspecting exact changes**: Commit 1 (`HEAD~1`) is the unmodified upstream snapshot at `d6e797a4`; Commit 2 (`HEAD`) applies the nanolized rewrite and documentation.
+- **Inspecting exact changes**: Commit 1 (`b1e06aee`) is the unmodified upstream snapshot at `d6e797a4`; Commit 2 (`82e6f023`) applies the nanolized rewrite and documentation. Later commits change this document only.
 
 ---
 
 ## 7. About *nanolize*, License & Citation
 
-[*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
+[*nanolize*](https://nvlabs.github.io/nanolize/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
 
-- **Project Page**: [nanolize.github.io/nanolize-project-page/](https://nanolize.github.io/nanolize-project-page/)
+- **Project Page**: [nvlabs.github.io/nanolize/](https://nvlabs.github.io/nanolize/)
 - **Documentation**: [ggeeyyi.github.io/nanolize-docs/](https://ggeeyyi.github.io/nanolize-docs/)
 - **Organization**: [github.com/nanolize](https://github.com/nanolize)
 
