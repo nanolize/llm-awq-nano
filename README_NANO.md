@@ -32,7 +32,7 @@ A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`mit-han-lab/llm-
 | **Behavior Checks** | **35 / 35 passed** (`9` original + `15` designed tests + `5` scenario files with `13` cases; `28` test files under `tests/`) + **2 / 2 GPU delivery checks** |
 | **Installation Checks** | **3 / 3 passed** (standalone build, install, import) |
 | **Performance Criteria** | **12 / 12 passed** on RTX 5090 (within 20% tolerance across Llama-2-7B W4A16 & NVILA-Lite-2B image/video workloads) |
-| **Harness & Agent** | *nanolize* (`2026-12-02`) · GPT-6.2 Astra (`scope=all`, `pair=on`, `parallel=on`, `unattended=on`, `performance=on`, `carry=auto`, `untested=keep`) · `$67.15` · `3h 19min` |
+| **Rewrite cost and wall time** | `$67.15` · `3h 19min` |
 | **Interactive Demo** | [nvlabs.github.io/nanolize/results/llm-awq/](https://nvlabs.github.io/nanolize/results/llm-awq/) |
 
 ---
@@ -59,7 +59,7 @@ Measured across source, configuration, and preserved repository files (excluding
 
 | Verification Track | Result | Notes |
 |---|---|---|
-| **Frozen behavior checks** | **35 / 35 pass** | Candidate 5 passed all 35 groups (`9/9` original + `15` designed test files + `5` scenario files with `13` cases) |
+| **Frozen behavior checks** | **35 / 35 pass** | The published version passed all 35 groups (`9/9` original + `15` designed test files + `5` scenario files with `13` cases) |
 | **GPU delivery checks** | **2 / 2 pass** | NVILA interactive image Q&A and peak GPU memory delivery checks |
 | **Installation checks** | **3 / 3 pass** | Builds, installs, and imports cleanly in an isolated environment |
 | **Performance criteria** | **12 / 12 pass** | All 12 RTX 5090 latency/throughput/memory metrics within 20% tolerance |
