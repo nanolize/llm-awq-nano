@@ -22,17 +22,15 @@ def main() -> None:
         "--model-path",
         "-m",
         type=str,
-        default="/home/yuming/workspace/qwen/models/nvila-internal-8b-v1",
+        required=True,
+        help="Local model directory",
     )
     parser.add_argument(
         "--quant_path",
         type=str,
         default="/PATH/TO/QUANT",
     )
-    # parser.add_argument("--model-path", "-m", type=str, default="Efficient-Large-Model/J65")
-    # parser.add_argument("--quant_path", type=str, default="/home/yuming/workspace/qwen/models/J65/llm/vila2-J65-w4-g128-awq-v2.pt")
     parser.add_argument("--conv-mode", "-c", type=str, default="auto")
-    # parser.add_argument("--media", type=str, default="/home/yuming/workspace/space_woaudio.mp4")
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument(
         "--act_scale_path",

@@ -13,6 +13,8 @@
 
 A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`mit-han-lab/llm-awq`](https://github.com/mit-han-lab/llm-awq/tree/d6e797a42b9ef7778de8ee2352116e0f48a78d61) at commit `d6e797a4` — **50.1% fewer source tokens** (**−49.8%** across rewritten source & config; Python lines cut **−59.1%** from `16,857 → 6,890`), keeping all **9 / 9 capabilities** (with all `41` CUDA extension files preserved verbatim), passing all **35 / 35 frozen behavior checks**, **2 / 2 GPU delivery checks**, **3 / 3 installation checks**, and all **12 / 12 RTX 5090 performance criteria**.
 
+> Size and verification results refer to the evaluated snapshot (`82e6f023`). The public copy now accepts local model paths for the InternVL and NVILA benchmarks and the NVILA media tests.
+
 > The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff b1e06aee 82e6f023` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
 ---
@@ -115,7 +117,7 @@ cd llm-awq-nano
 python -m pip install -e .
 
 # Build the preserved CUDA kernels
-cd awq/kernels && python setup.py install
+(cd awq/kernels && python setup.py install)
 ```
 
 ### Basic Usage
@@ -128,7 +130,12 @@ python -m awq.entry --model_path /path/to/model   --w_bit 4 --q_group_size 128  
 python -m awq.entry --model_path /path/to/model   --tasks wikitext --w_bit 4 --q_group_size 128   --load_awq awq_cache/model-w4-g128.pt --q_backend fake
 ```
 
+The TinyChat InternVL and NVILA benchmarks take a model directory via `--model-path`.
+
 ### Running Tests
+
+For the NVILA media tests, place the NVILA-Lite-2B checkpoint in `assets/NVILA-Lite-2B/`
+at the repository root or point `NVILA_MODEL_PATH` to its local directory.
 
 ```bash
 # Run frozen nanolize contract tests (CPU/GPU tests depending on hardware)
@@ -152,7 +159,7 @@ python -m pytest tests/nanolize_contracts
 - **Shared helpers & deduplication**: Repeated boilerplate across the five TinyChat demo programs, vision inputs, attention modules, INT4 packing, and worker options was factored into clean shared modules (`awq/evaluation.py`, `awq/utils/int4.py`, `tinychat/chat_runtime.py`, `tinychat/models/attention.py`, `tinychat/models/vision_inputs.py`, `tinychat/serve/worker_options.py`), cutting Python source lines by **59.1%** (`16,857 → 6,890`).
 - **CUDA kernels untouched**: All `41` files in `awq/kernels/csrc/` remain byte-identical to upstream `d6e797a4`.
 - **Preserved documentation**: Upstream [`README.md`](README.md) is kept at the repository root with a top notice linking here, and [`LICENSE`](LICENSE) is preserved verbatim.
-- **Inspecting exact changes**: Commit 1 (`b1e06aee`) is the unmodified upstream snapshot at `d6e797a4`; Commit 2 (`82e6f023`) applies the nanolized rewrite and documentation. Later commits change this document only.
+- **Inspecting exact changes**: Commit 1 (`b1e06aee`) is the unmodified upstream snapshot at `d6e797a4`; Commit 2 (`82e6f023`) applies the nanolized rewrite and documentation.
 
 ---
 

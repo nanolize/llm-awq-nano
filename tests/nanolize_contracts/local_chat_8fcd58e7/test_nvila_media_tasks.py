@@ -12,7 +12,8 @@ from PIL import Image
 from transformers.modeling_utils import no_init_weights
 
 
-MODEL = "/home/bohan/nanolize-runs/llm-awq-3/assets/NVILA-Lite-2B"
+_DEFAULT_MODEL = Path(__file__).resolve().parents[3] / "assets" / "NVILA-Lite-2B"
+MODEL = str(Path(os.environ.get("NVILA_MODEL_PATH", _DEFAULT_MODEL)).expanduser().resolve())
 
 
 @pytest.fixture

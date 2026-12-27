@@ -13,7 +13,7 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 def main() -> None:
     options = argparse.ArgumentParser()
-    options.add_argument("--model-path", "-m", default="/home/yuming/workspace/qwen/models/nvila-internal-8b-v1")
+    options.add_argument("--model-path", "-m", required=True, help="Local model directory")
     options.add_argument("--quant_path", default="/PATH/TO/QUANT")
     options.add_argument("--conv-mode", "-c", default="auto")
     options.add_argument("--device", default="cuda:0")
